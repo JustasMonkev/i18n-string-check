@@ -237,3 +237,24 @@ func FuzzBytes(f *testing.F) {
 		}
 	})
 }
+
+// Statement boundaries the scanner must get right, or a later literal is
+// silently lost or the file fails to scan.
+func TestStatementBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, path, source, want string }{
+		{"regex after if condition", "a.ts", `if (enabled) /}/.test(value); const label = "Sign in now";`, "Sign in now"},
+		{"regex after while condition", "a.ts", "while (x) /}/.exec(y)\nconst label = \"Sign in now\";", "Sign in now"},
+		{"generic constraint after newline", "a.tsx", "const f = <T extends\n Object>(x: T) => x; const label = \"Sign in now\";", "Sign in now"},
+		{"generic constraint after tab", "a.tsx", "const f = <T extends\tObject>(x: T) => x; const label = \"Sign in now\";", "Sign in now"},
+		{"JSX attribute named extends", "a.tsx", `const a = <Foo extends={1} title="Sign in now" />;`, "Sign in now"},
+		{"bracket after side-effect import", "a.js", "import './setup'\n['Sign in now'].forEach(render)", "Sign in now"},
+		{"paren after import from", "a.js", "import x from './setup'\n('Sign in now').trim()", "Sign in now"},
+		{"bracket after export from", "a.js", "export { a } from './a'\n['Sign in now'].forEach(render)", "Sign in now"},
+		{"multi-line import", "a.ts", "import {\n  a,\n} from './Sign in later'\nconst label = 'Sign in now'", "Sign in now"},
+		{"import attributes on next line", "a.ts", "import data from './Sign in later.json'\n  with { type: 'json' }\nconst label = 'Sign in now'", "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
+		})
+	}
+}

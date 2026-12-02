@@ -161,14 +161,18 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 	ternary := 0      // unmatched ? in this region
 	caseLabel := false
 	typeAlias := false
-	pending := block // brace kind forced by class/interface/enum; block = none
+	pending := block    // brace kind forced by class/interface/enum; block = none
+	control := false    // previous token was if, while or for: a condition follows
+	specifier := false  // previous token was import or from: a module name may follow
+	moduleDone := false // this import/export statement has its module name
 	endStmt := func() {
-		cur, typeAlias, pending, last, typeMode, angles = c, false, block, tStmt, false, 0
+		cur, typeAlias, pending, last, typeMode, angles, moduleDone = c, false, block, tStmt, false, 0, false
 	}
 
 	for l.pos < len(src) {
 		ch := src[l.pos]
-		if ch == '\n' && (typeMode || (k == block && (cur != c || typeAlias))) && (last.endsExpr() || last == tGt) && !continuesLine(src, l.skipTrivia()) {
+		if ch == '\n' && (typeMode || (k == block && (cur != c || typeAlias))) && (last.endsExpr() || last == tGt) &&
+			(!continuesLine(src, l.skipTrivia()) || moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0) {
 			// Automatic semicolon insertion ends the statement and any type.
 			if k == block && (cur != c || typeAlias) && pending == block && (last != tGt || typeAlias) {
 				endStmt()
@@ -199,8 +203,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			l.pos += end + 4
 			continue
 		}
-		wasDot, wasRequire := dot, require
-		dot, require = false, false
+		wasDot, wasRequire, wasControl, wasSpecifier := dot, require, control, specifier
+		dot, require, control, specifier = false, false, false, false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -216,6 +220,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			if !skip {
 				l.emit(start, unquoteJS(string(src[start+1:l.pos-1]), ch), false)
 			}
+			moduleDone = moduleDone || wasSpecifier
 			last = tValue
 		case ch == '`':
 			l.template(cur)
@@ -277,6 +282,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			if ch == '(' {
 				l.code(paren, childCtx, wasRequire, ')')
 				last = tCloseParen
+				if wasControl {
+					last = tBlockKw // a statement follows, as in if (x) /re/.test(y)
+				}
 			} else {
 				l.code(bracket, childCtx, false, ']')
 				last = tValue
@@ -332,8 +340,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 					last = tOp
 					if k == block {
 						cur.exported = true
+						specifier = word[0] == 'i'
 					}
 				}
+			case "from":
+				specifier = k == block && cur.exported
+			case "if", "while", "for":
+				control = next == '('
+
 			case "type":
 				if k == block && !prev.endsExpr() && isIdentStart(next) {
 					last, typeAlias = tOp, true
@@ -658,7 +672,8 @@ func (l *lexer) jsxElement(c ctx) bool {
 		}
 	}
 	if next := skipTrivia(src, i); !strings.ContainsRune(">/{", rune(byteAt(src, next))) && !isIdentStart(byteAt(src, next)) ||
-		bytes.HasPrefix(src[next:], []byte("extends ")) {
+		bytes.HasPrefix(src[next:], []byte("extends")) && byteAt(src, skipTrivia(src, next+7)) != '=' && next+7 < len(src) &&
+			(src[next+7] <= ' ' || src[next+7] == '/') {
 		return false // a generic arrow function such as <T,>(...) or <T extends U>(...)
 	}
 	l.pos = i
