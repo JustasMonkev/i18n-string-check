@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -50,6 +52,10 @@ type configFile struct {
 }
 
 func main() {
+	if os.Getenv("GOGC") == "" {
+		// A short run that keeps most of what it allocates: collect less often.
+		debug.SetGCPercent(400)
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
@@ -79,12 +85,14 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 }
 
 func check(cfg config) (report.Summary, error) {
-	idx, err := i18nindex.Load(cfg.enJSON, cfg.minLength)
-	if err != nil {
-		return report.Summary{}, err
-	}
+	// Loading en.json is CPU work and listing files is I/O, so do both at once.
+	var idx *i18nindex.Index
+	var loadErr error
+	var wg sync.WaitGroup
+	wg.Go(func() { idx, loadErr = i18nindex.Load(cfg.enJSON, cfg.minLength) })
 	files, err := scan.DiscoverFiles(cfg.sourceDir, scan.Options{Extensions: cfg.exts, Exclude: cfg.excludes})
-	if err != nil {
+	wg.Wait()
+	if err = cmp.Or(loadErr, err); err != nil {
 		return report.Summary{}, err
 	}
 	findings, err := scanAndMatch(files, cfg.minLength, idx, cfg.mode, cfg.similarityFlow)

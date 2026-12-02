@@ -4,6 +4,7 @@
 package index
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -44,7 +45,12 @@ type Index struct {
 	// patterns that can match.
 	byFirst, byLast [256][]int
 	unbucketed      []int
-	similar         []similarEntry
+	// values are the indexed translation values in en.json order. The
+	// similarity tables below are built from them on first use, since most
+	// runs never look up a similar value.
+	values      []Match
+	similarOnce sync.Once
+	similar     []similarEntry
 	// postings maps a word to the similar entries that contain it.
 	postings map[string][]int
 	// counts holds reusable per-entry shared-word counters for similarity lookups.
@@ -96,10 +102,10 @@ func FromBytes(content []byte, minLength int) (*Index, error) {
 	// and a nested path can flatten to the same key; both values are kept.
 	var flat [][2]string
 	flatten("", raw, &flat)
-	slices.SortFunc(flat, func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
+	slices.SortFunc(flat, func(a, b [2]string) int { return cmp.Or(strings.Compare(a[0], b[0]), strings.Compare(a[1], b[1])) })
 	flat = slices.Compact(flat)
 
-	idx := &Index{entries: map[string][]Match{}, postings: map[string][]int{}}
+	idx := &Index{entries: make(map[string][]Match, len(flat)), values: make([]Match, 0, len(flat))}
 	idx.counts.New = func() any { return new([]int32) }
 	for _, kv := range flat {
 		if normalize.TrimmedLength(kv[1]) >= minLength {
@@ -127,13 +133,7 @@ func flatten(prefix string, raw map[string]any, flat *[][2]string) {
 func (i *Index) add(key, value string) {
 	match := Match{Key: key, Value: value, NormalizedValue: normalize.Normalize(value)}
 	i.entries[match.NormalizedValue] = append(i.entries[match.NormalizedValue], match)
-	if runes, ok := similarityEligible(match.NormalizedValue); ok {
-		words := wordSet(match.NormalizedValue)
-		for _, word := range words {
-			i.postings[word] = append(i.postings[word], len(i.similar))
-		}
-		i.similar = append(i.similar, similarEntry{match: match, runes: runes, words: len(words)})
-	}
+	i.values = append(i.values, match)
 	templates := icuPluralTemplates(value)
 	if templates == nil {
 		templates = []string{value}
@@ -208,6 +208,7 @@ func (i *Index) LookupSimilarNormalized(normalized string) []Match {
 	if !ok {
 		return nil
 	}
+	i.similarOnce.Do(i.buildSimilar)
 	words := wordSet(normalized)
 	counts := i.counts.Get().(*[]int32)
 	if len(*counts) < len(i.similar) {
@@ -260,6 +261,19 @@ func (i *Index) LookupSimilarNormalized(normalized string) []Match {
 	return matches[:min(len(matches), 3)]
 }
 
+func (i *Index) buildSimilar() {
+	i.postings = map[string][]int{}
+	for _, match := range i.values {
+		if runes, ok := similarityEligible(match.NormalizedValue); ok {
+			words := wordSet(match.NormalizedValue)
+			for _, word := range words {
+				i.postings[word] = append(i.postings[word], len(i.similar))
+			}
+			i.similar = append(i.similar, similarEntry{match: match, runes: runes, words: len(words)})
+		}
+	}
+}
+
 // HasExactValue reports whether value is exactly a matched translation, or
 // exactly the plural branch a variant match came from.
 func HasExactValue(matches []Match, value string) bool {
@@ -272,6 +286,9 @@ func HasExactValue(matches []Match, value string) bool {
 // {name} matches any text and # any number.
 func compilePattern(template string) (pattern, bool) {
 	normalized := normalize.Normalize(template)
+	if !strings.ContainsAny(normalized, "{#") {
+		return pattern{}, false // no placeholder, so not a pattern
+	}
 	var out, part strings.Builder
 	var parts []string
 	literals := 0
@@ -318,6 +335,9 @@ var icuPluralHeader = regexp.MustCompile(`\{\s*[^\s{},]+\s*,\s*(?:plural|selecto
 // exactly as written: category branches (one {...}) and exact-value branches
 // (=0 {...}). ICU keywords are case-sensitive, so "One {" is text.
 func icuPluralTemplates(value string) []string {
+	if !strings.Contains(value, "plural") && !strings.Contains(value, "selectordinal") {
+		return nil // cheap check before the regexp
+	}
 	header := icuPluralHeader.FindStringIndex(value)
 	if header == nil {
 		return nil
