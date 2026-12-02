@@ -197,17 +197,22 @@ func TestMalformedBracedEscapesScanLinearly(t *testing.T) {
 
 // TestScanIsLinear feeds inputs that make naive lookahead quadratic.
 func TestScanIsLinear(t *testing.T) {
-	for name, src := range map[string]string{
-		"line comments": "x\n" + strings.Repeat("// comment\n", 200000),
-		"blank lines":   "x" + strings.Repeat("\n", 1000000),
-		"open tags":     strings.Repeat("a = <b<c ", 50000),
-		"decorators":    strings.Repeat("@d(\n", 50000),
-		"brackets":      strings.Repeat("([{", 300) + strings.Repeat("x", 100000),
-	} {
-		start := time.Now()
-		BytesFiltered("linear.tsx", []byte(src), 1, func(string) bool { return false })
-		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-			t.Errorf("%s: scan took %v; want linear time", name, elapsed)
+	cases := map[string]string{
+		"line comments":         "x\n" + strings.Repeat("// comment\n", 200000),
+		"blank lines":           "x" + strings.Repeat("\n", 1000000),
+		"open tags":             strings.Repeat("a = <b<c ", 50000),
+		"decorators":            strings.Repeat("@d(\n", 50000),
+		"brackets":              strings.Repeat("([{", 300) + strings.Repeat("x", 100000),
+		"ternary colons":        strings.Repeat("?(x):a extends b?(x):", 5000),
+		"nested ternary colons": strings.Repeat("c?(x):(", 1500) + strings.Repeat(")", 1500),
+	}
+	for _, path := range []string{"linear.tsx", "linear.ts"} {
+		for name, src := range cases {
+			start := time.Now()
+			BytesFiltered(path, []byte(src), 1, func(string) bool { return false })
+			if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+				t.Errorf("%s (%s): scan took %v; want linear time", name, path, elapsed)
+			}
 		}
 	}
 }
@@ -255,6 +260,399 @@ func TestStatementBoundaries(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
+		})
+	}
+}
+
+func requireNoLiterals(t *testing.T, literals []Literal) {
+	t.Helper()
+	if len(literals) != 0 {
+		t.Fatalf("expected no literals, got %#v", literals)
+	}
+}
+
+func TestAngleBracketTypeAssertion(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"type literal assertion", `const a = <{label: "Sign in now"}>value;`, ""},
+		{"asserted object key", `const a = <Foo>{"Sign in now": true};`, ""},
+		{"nested generic assertion", `const a = <Array<{label: "Sign in now"}>>value;`, ""},
+		{"chained assertions", `const a = <Foo><Bar>{"Sign in now": true};`, ""},
+		{"asserted object value", `const a = <Foo>{label: "Sign in now"};`, "Sign in now"},
+		{"parenthesized asserted object value", `const a = <Foo>({label: "Sign in now"});`, "Sign in now"},
+		{"generic arrow in ts", `const f = <T>(x: T) => { const label = "Sign in now"; };`, "Sign in now"},
+		{"generic return type", `function f(): Promise<string> { return "Sign in now"; }`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestStatementLabelVsTypeAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"labeled block", `outer: { const label = "Sign in now"; }`, "Sign in now"},
+		{"labeled block after ASI", "const x = 1\nouter: { const label = \"Sign in now\"; }", "Sign in now"},
+		{"nested labels", `outer: inner: { const label = "Sign in now"; }`, "Sign in now"},
+		{"labeled block after if", `if (ok) outer: { const label = "Sign in now"; }`, "Sign in now"},
+		{"parameter type annotation", `function f(a: { x: "Sign in now" }) {}`, ""},
+		{"variable type annotation", `let a: { x: "Sign in now" };`, ""},
+		{"multi-declarator type annotation", `let a = 1, b: { x: "Sign in now" } = v;`, ""},
+		{"class field type annotation", `class C { x: { y: "Sign in now" }; }`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestExportFilterAfterFunctionExpressionBody(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"arrow declarator followed by sibling", `export const first = () => {}, label = "Sign in now";`, ""},
+		{"function expression followed by sibling", `export const first = function() {}, label = "Sign in now";`, ""},
+		{"class expression followed by sibling", `export const first = class {}, label = "Sign in now";`, ""},
+		{"multiline comma continuation", "export const first = () => {}\n, label = \"Sign in now\";", ""},
+		{"export function ends on newline", "export function f() {}\nconst label = \"Sign in now\";", "Sign in now"},
+		{"export function ends on same line", `export function f() {} const label = "Sign in now";`, "Sign in now"},
+		{"export arrow ends on newline", "export const first = () => {}\nconst label = \"Sign in now\";", "Sign in now"},
+		{"string inside exported arrow body", `export const first = () => { return "Sign in now"; }, label = "Filtered out";`, "Sign in now"},
+		{"export class ends on same line", `export class C {} const label = "Sign in now";`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestJSXTypeArgumentFunctionArrow(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"function type arg with children", `const x = <List<() => void>>Sign in now</List>;`, "Sign in now"},
+		{"function type arg with attribute", `const x = <List<(x: string) => string> title="Sign in now" />;`, "Sign in now"},
+		{"nested generic with function type arg", `const x = <List<Map<string, () => Promise<number>>>>Sign in now</List>;`, "Sign in now"},
+		{"simple type arg", `const x = <List<string> title="Sign in now" />;`, "Sign in now"},
+		{"generic arrow in tsx", `const f = <T,>(x: T) => { return "Sign in now"; };`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.tsx", tc.source, 8), tc.want)
+		})
+	}
+}
+
+func TestBlockCommentNewlineASI(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"newline inside block comment ends export", "export const first = 1 /*\n*/ const label = \"Sign in now\";", "Sign in now"},
+		{"inline block comment does not end export", `export const first = 1 /* no newline */ , label = "Sign in now";`, ""},
+		{"inline block comment before next token", `export const first = 1 /* no newline */ const label = "Sign in now";`, ""},
+		{"block comment newline before continuation op", "export const first = 1 /*\n*/ + \"Sign in now\";", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestDecoratorArgsBalancing(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"double-quoted open paren", `@annotate("(", "Sign in now") export class A {}`, ""},
+		{"single-quoted close paren", `@annotate(')', "Sign in now") export class A {}`, ""},
+		{"template with open paren", "@annotate(`(`, \"Sign in now\") export class A {}", ""},
+		{"template substitution with quoted paren", "@annotate(`${fn(\")\")}`, \"Sign in now\") export class A {}", ""},
+		{"block comment with paren", `@annotate(/* ) */ "Sign in now") export class A {}`, ""},
+		{"line comment with paren", "@annotate( // (\n\"Sign in now\") export class A {}", ""},
+		{"non-exported class still emits", `@annotate("(", "Sign in now") class A {}`, "Sign in now"},
+		{"exported class method still emits", `@annotate("(", "Filtered out") export class A { m() { return "Sign in now"; } }`, "Sign in now"},
+		{"statement after exported class still emits", `@annotate("(", "Filtered out") export class A {} const label = "Sign in now";`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestFunctionTypeArrowInTypeContext(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"type literal member function type", `type T = { f: () => { label: "Sign in now" } };`, ""},
+		{"variable function type annotation", `let f: () => { a: "Sign in now" };`, ""},
+		{"type alias function type", `type T = () => { label: "Sign in now" };`, ""},
+		{"class field function type", `class C { f: () => { label: "Sign in now" }; }`, ""},
+		{"parameter function type", `function g(cb: () => { label: "Sign in now" }) {}`, ""},
+		{"as function type", `const x = v as () => { label: "Sign in now" };`, ""},
+		{"runtime arrow block", `const f = () => { const label = "Sign in now" };`, "Sign in now"},
+		{"runtime arrow with return type", `const f = (): Foo => { return "Sign in now" };`, "Sign in now"},
+		{"runtime arrow with type literal return type", `const f = (): { a: "Filtered out" } => { return { a: "Sign in now" }; };`, "Sign in now"},
+		{"runtime arrow with generic function return type", `const f = (): Promise<() => { a: "Filtered out" }> => { return "Sign in now"; };`, "Sign in now"},
+		{"variable function type with runtime initializer", `let f: () => { a: "Filtered out" } = () => { return { a: "Sign in now" }; };`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestArrowWithFunctionReturnType(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{
+			"generic arrow returning function type",
+			`export const f = <A>(h: H): (e: E) => Promise<A> => { throw new Error("Sign in now please") }`,
+			"Sign in now please",
+		},
+		{
+			"multiline arrow returning function type",
+			"const makeResolve = (\n): (method: string) => Effect.Effect<R, E> => {\n  if (x) { g(\"Sign in now please\") }\n}",
+			"Sign in now please",
+		},
+		{
+			"curried generic arrow after generic instantiation",
+			"export const Service = <Self>() => <Id extends string>(\n  id: Id\n) => ServiceClass<Self, Id, {\n}> =>\n(\n) => {\n  throw new Error(\"Sign in now please\")\n}",
+			"Sign in now please",
+		},
+		{
+			"curried arrow with generic function return type",
+			"export const Service = <Self>(): <Id extends string, E = never>(\n  id: Id\n) => ServiceClass<Self, Id, { a: \"Filtered out\" }> =>\n(\n) => {\n  throw new Error(\"Sign in now please\")\n}",
+			"Sign in now please",
+		},
+		{
+			"generic function return type with block body",
+			`export const cors = (opts?: { a: "Filtered out" }): <E, R>(app: Effect<E, R>) => Effect<E, R> => { return "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"function return type with type literal return",
+			`const f = (): (e: E) => { label: "Filtered out" } => { return { label: "Sign in now please" } }`,
+			"Sign in now please",
+		},
+		{
+			"parenthesized union return type",
+			`const f = (): (string | number) => { return "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"parenthesized function return type",
+			`const f = (): ((e: E) => Promise<A>) => { return (e) => { throw new Error("Sign in now please") } }`,
+			"Sign in now please",
+		},
+		{
+			"conditional return type with function branches",
+			`export const f = <R>(): [R] extends [never] ? (a: string) => Promise<void> : (a: number) => Promise<R> => { throw new Error("Sign in now please") }`,
+			"Sign in now please",
+		},
+		{
+			"conditional type inside generic return type",
+			`export const make = <K>(): Policy<K extends Key ? K : View<K>> => { return { kind: "Sign in now please" } }`,
+			"Sign in now please",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.ts", tc.source, 8), tc.want)
+		})
+	}
+}
+
+func TestTypedArrowInTernaryBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{
+			"inline async typed arrow in ternary",
+			`const g = x ? async (): Promise<R> => { return { reason: "Sign in now please" } } : y`,
+			"Sign in now please",
+		},
+		{
+			"multiline async typed arrow in ternary",
+			"function m(o) {\n  const g = o\n    ? async (): Promise<R> => {\n        return { reason: \"Sign in now please\" };\n      }\n    : undefined;\n}",
+			"Sign in now please",
+		},
+		{
+			"call expression in ternary true branch",
+			`const r = (c) => c === "" ? f("Sign in now please") : g()`,
+			"Sign in now please",
+		},
+		{
+			"call expression before object else branch",
+			`const r = x ? f() : { label: "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"grouped ident before object else branch",
+			`const r = x ? (a) : { label: "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"grouped ident before arrow else branch",
+			`const r = x ? (a) : (b) => { return "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"grouped ident before bare arrow else branch",
+			`const r = x ? (a) : b => { return "Sign in now please" }`,
+			"Sign in now please",
+		},
+		{
+			"typed arrow with type literal return in ternary",
+			`const g = x ? (a: number): { label: "Filtered out" } => { return { label: "Sign in now please" } } : y`,
+			"Sign in now please",
+		},
+		{
+			"async arrow with function return type in ternary",
+			`const g = x ? async (): (e: E) => Promise<R> => { return (e) => { throw new Error("Sign in now please") } } : undefined`,
+			"Sign in now please",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.ts", tc.source, 8), tc.want)
+		})
+	}
+}
+
+func TestNoSpaceComparisonBeforeCommaAndArrow(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, source, want string
+	}{
+		{"call arg comparison before unparenthesized arrow", "a.js", `f(a<b, x => { alert("Sign in now") })`, "Sign in now"},
+		{"minified var comparison before object", "a.js", `var a=e<t,o={label:"Sign in now"};`, "Sign in now"},
+		{"for-init comparison before array of objects", "a.js", `for(var n=0,r=e<t,o=[{label:"Sign in now"}];n<o.length;n++){}`, "Sign in now"},
+		{"member comparison before object in ts", "a.ts", `const ok = a.length<b.length, y = { label: "Sign in now" };`, "Sign in now"},
+		{"comparison before jsx arrow in tsx", "a.tsx", `const ok = x<y, show = () => <b>Sign in now</b>;`, "Sign in now"},
+		{"type alias generic default filtered", "a.ts", `type A<T = string> = { k: "Sign in now" }`, ""},
+		{"type alias generic default object type filtered", "a.ts", `type A<T = { k: "Sign in now" }> = T`, ""},
+		{"function generic default emits body", "a.ts", `function f<T = X>() { g("Sign in now") }`, "Sign in now"},
+		{"function generic default filters default type", "a.ts", `function f<T = { k: "Filtered out" }>() { g("Sign in now") }`, "Sign in now"},
+		{"generator function generic default filters default type", "a.ts", `function* f<T = { k: "Filtered out" }>() { g("Sign in now") }`, "Sign in now"},
+		{"class generic default filters default type", "a.ts", `class C<T = { k: "Filtered out" }> { m() { return "Sign in now" } }`, "Sign in now"},
+		{"interface generic default filters default type", "a.ts", `interface I<T = { k: "Filtered out" }> { a: "Filtered out" }`, ""},
+		{"class method generic default filters default type", "a.ts", `class C { m<T = { k: "Filtered out" }>() { return "Sign in now" } }`, "Sign in now"},
+		{"object method generic default filters default type", "a.ts", `const o = { m<T = { k: "Filtered out" }>() { return "Sign in now" } }`, "Sign in now"},
+		{"ts generic arrow default filters default type", "a.ts", `const f = <T = { k: "Filtered out" }>(x: T) => { return "Sign in now" }`, "Sign in now"},
+		{"generic function type default filters default type", "a.ts", `let f: <T = { k: "Filtered out" }>(x: T) => { k: "Filtered out" } = () => ({ k: "Sign in now" })`, "Sign in now"},
+		{"import type inside generic filters type literal", "a.ts", `const f = (x: Exclude<import("./mod").T, { k: "Filtered out" }>) => "Sign in now";`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, tc.path, tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+func TestExportedClassFieldObjectLiteral(t *testing.T) {
+	for _, tc := range []struct {
+		name, source, want string
+	}{
+		{"ternary object branch", `export class A { x = cond ? { label: "Sign in now" } : null; }`, "Sign in now"},
+		{"logical-or object", `export class A { x = a || { label: "Sign in now" }; }`, "Sign in now"},
+		{"unary-not object", `export class A { x = !{ label: "Sign in now" }; }`, "Sign in now"},
+		{"type-asserted object value", `export class A { x = <Foo>{ label: "Sign in now" }; }`, "Sign in now"},
+		{"non-exported type-asserted object key filtered", `class A { x = <Foo>{"Sign in now": true}; }`, ""},
+		{"exported type-asserted object key filtered", `export class A { x = <Foo>{"Sign in now": true}; }`, ""},
+		{"exported ternary object key filtered", `export class A { x = cond ? {"Sign in now": true} : null; }`, ""},
+		// Known limitation, also in earlier versions: the export filter covers
+		// direct string fields of an exported class.
+		{"known limitation: exported direct string field is filtered", `export class A { title = "Sign in now" }`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+// An arrow function cannot be called, indexed or used as a template tag, so a
+// line starting with ( [ or ` after an exported arrow's body is a new
+// statement and its strings are not part of the export.
+func TestExportedArrowBodyEndsBeforeNextLine(t *testing.T) {
+	for _, tc := range []struct{ name, path, source, want string }{
+		{"bracket after arrow", "a.js", "export const a = () => {}\n[1].map(() => alert(\"Sign in now\"))", "Sign in now"},
+		{"paren after arrow", "a.js", "export let a = x => {}\n(() => alert(\"Sign in now\"))()", "Sign in now"},
+		{"template after arrow", "a.js", "export const a = () => {}\n`${t(\"Sign in now\")}`.trim()", "Sign in now"},
+		{"typed arrow", "a.ts", "export const a = (): void => {}\n[1].map(() => alert(\"Sign in now\"))", "Sign in now"},
+		{"default export arrow", "a.js", "export default () => {}\n[1].map(() => alert(\"Sign in now\"))", "Sign in now"},
+		{"comma continues the declaration", "a.js", "export const a = () => {}\n, b = \"Sign in now\"", ""},
+		{"function expression call continues", "a.js", "export const a = function() {}\n(\"Sign in now\")", ""},
+		{"unary minus after arrow", "a.js", "export const a = () => {}\n-alert(\"Sign in now\")", "Sign in now"},
+		{"regex after arrow", "a.js", "export const a = () => {}\n/x/.test(alert(\"Sign in now\"))", "Sign in now"},
+		{"JSX after arrow", "a.tsx", "export const a = () => {}\n<div>Sign in now</div>", "Sign in now"},
+		{"ternary branch continues", "a.js", "export const a = c ? () => {}\n: \"Sign in now\"", ""},
+		{"carry lasts one token", "a.js", "export const a = () => {}, b = f\n(\"Sign in now\")", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, tc.path, tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
+		})
+	}
+}
+
+// Pins the async, optional-parameter and conditional-type rules used to tell
+// a typed arrow's return type from a ternary colon or a type.
+func TestTypedArrowAndConditionalTypeRules(t *testing.T) {
+	for _, tc := range []struct{ name, source, want string }{
+		{"async typed arrow in ternary", `const g = c ? async (a): R => 1 : { label: "Sign in now" }`, "Sign in now"},
+		{"optional parameter typed arrow in ternary", `const g = c ? (a?: T): R => 1 : { label: "Sign in now" }`, "Sign in now"},
+		{"bare optional parameter typed arrow in ternary", `const g = c ? (a?): R => 1 : { label: "Sign in now" }`, "Sign in now"},
+		{"conditional type annotation", `let v: T extends U ? { a: "Sign in now" } : Y = 1`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			literals := extractSource(t, "a.ts", tc.source, 8)
+			if tc.want == "" {
+				requireNoLiterals(t, literals)
+			} else {
+				requireOneLiteral(t, literals, tc.want)
+			}
 		})
 	}
 }

@@ -119,6 +119,17 @@ const (
 
 func (t tok) endsExpr() bool { return t >= tIdent }
 
+// angleKind classifies the outermost open '<...>' in code().
+type angleKind uint8
+
+const (
+	angleNone   angleKind = iota // none open, or nested inside an existing type (e.g. Promise<T>)
+	angleExpr                    // '<' after an expression ident (foo<T>() or a<b): '>' exits typeMode as tGt; '=' exits typeMode
+	angleParams                  // '<' opening type params in a declaration (type/class/interface/function/method): '>' exits as tGt; '=' is a default
+	angleAssert                  // '<' starting an expr in .ts (<T>expr or <T>(x) => ...): '>' exits typeMode as tOp; '=' is a default
+	angleFnType                  // '<' after tTypeOp (: <T>(x) => R): '>' keeps typeMode and sets fnTypeParams; '=' is a default
+)
+
 type lexer struct {
 	src                    []byte
 	pos                    int
@@ -144,7 +155,10 @@ func (l *lexer) fail(msg string) {
 }
 
 // code lexes one bracketed region until closer (0 for the whole file).
-func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
+// When k == paren, it returns 2 for an unambiguous parameter list (empty (),
+// or containing top-level ':', '...' or optional '?'), 1 if it contains a
+// top-level ',', and 0 otherwise.
+func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	if l.depth++; l.depth > 2000 {
 		l.fail("nesting too deep")
 		l.pos = len(l.src)
@@ -152,34 +166,83 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 	defer func() { l.depth-- }()
 
 	src := l.src
-	cur := c          // c plus statement-level filters (export) in a block
-	last := tStart    // previous token
-	typeMode := false // inside a type annotation, `as` or generic type arguments
-	angles := 0       // open generic < in typeMode
-	dot := false      // previous token was a member access dot
-	require := false  // previous token was the identifier require
-	ternary := 0      // unmatched ? in this region
+
+	// Per-region state. Groups:
+	// - Statement/scope: cur (region ctx plus statement-level export in block),
+	//   last (previous token), pending (class/interface/enum body expected next),
+	//   typeAlias/inInit/caseLabel/moduleDone (current statement flags), ternary.
+	// - Type mode: typeMode is active inside ': T', 'as T', 'satisfies T', or
+	//   '<...>'; angles counts open '<'; angle classifies the outermost '<...>'
+	//   (expr args vs declaration params vs .ts type assertion vs generic fn type);
+	//   retType marks ': T' after ')' so the outer '=>' stays a runtime arrow;
+	//   extendsMask tracks 'extends' per angle depth for conditional types
+	//   (matched by condType).
+	// - Single-token carries (saved into was* at the top of each token): dot,
+	//   require, control, specifier, asyncKw, fnKw (function/'*' before a name),
+	//   declName (function/method name that may take '<T = ...>'), fnTypeParams
+	//   (just closed angleFnType so '(' stays in typeMode), lineBreak.
+	// - Paren/arrow disambiguation (properties of the just-closed ')'):
+	//   arrowParams, arrowUnambig (unambiguous params or preceded by async),
+	//   parenParamList (pk > 0 or preceded by fnTypeParams), and pKind (return
+	//   value when k == paren).
+	cur := c
+	last := tStart
+	typeMode := false
+	angles := 0
+	angle := angleNone
+	fnTypeParams := false
+	retType := false
+	var extendsMask uint64
+	condType := 0
+	dot := false
+	require := false
+	asyncKw := false
+	fnKw := false
+	declName := false
+	arrowParams := false
+	arrowUnambig := false
+	parenParamList := false
+	pKind := uint8(0)
+	ternary := 0
 	caseLabel := false
 	typeAlias := false
-	pending := block    // brace kind forced by class/interface/enum; block = none
-	control := false    // previous token was if, while or for: a condition follows
-	specifier := false  // previous token was import or from: a module name may follow
-	moduleDone := false // this import/export statement has its module name
+	inInit := false
+	lineBreak := false
+	arrowEnd := false // previous token closed an arrow function's block body
+	pending := block
+	control := false
+	specifier := false
+	moduleDone := false
+	clearType := func() {
+		typeMode, angles, angle, retType, extendsMask, condType = false, 0, angleNone, false, 0, 0
+	}
 	endStmt := func() {
-		cur, typeAlias, pending, last, typeMode, angles, moduleDone = c, false, block, tStmt, false, 0, false
+		cur, typeAlias, pending, last, moduleDone = c, false, block, tStmt, false
+		inInit, caseLabel = false, false
+		clearType()
+	}
+	onNewline := func() {
+		lineBreak = true
+		if (typeMode || (k == block && (cur != c || typeAlias || inInit))) && (last.endsExpr() || last == tGt) &&
+			(!continuesLine(src, l.skipTrivia()) ||
+				moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
+				// After an arrow function's body only , or : continues the
+				// expression, so anything else on the next line starts a new statement.
+				arrowEnd && strings.IndexByte(",:", byteAt(src, l.skipTrivia())) < 0) {
+			// Automatic semicolon insertion ends the statement and any type.
+			if k == block && (cur != c || typeAlias || inInit) && pending == block && (last != tGt || typeAlias) {
+				endStmt()
+			}
+			if angles == 0 {
+				clearType()
+			}
+		}
 	}
 
 	for l.pos < len(src) {
 		ch := src[l.pos]
-		if ch == '\n' && (typeMode || (k == block && (cur != c || typeAlias))) && (last.endsExpr() || last == tGt) &&
-			(!continuesLine(src, l.skipTrivia()) || moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0) {
-			// Automatic semicolon insertion ends the statement and any type.
-			if k == block && (cur != c || typeAlias) && pending == block && (last != tGt || typeAlias) {
-				endStmt()
-			}
-			if angles == 0 {
-				typeMode = false
-			}
+		if ch == '\n' {
+			onNewline()
 		}
 		if ch <= ' ' {
 			l.pos++
@@ -198,17 +261,22 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			if end < 0 {
 				l.fail("unterminated comment")
 				l.pos = len(src)
-				return
+				return 0
 			}
+			hasNewline := bytes.IndexByte(src[l.pos+2:l.pos+2+end], '\n') >= 0
 			l.pos += end + 4
+			if hasNewline {
+				onNewline()
+			}
 			continue
 		}
-		wasDot, wasRequire, wasControl, wasSpecifier := dot, require, control, specifier
-		dot, require, control, specifier = false, false, false, false
+		wasDot, wasRequire, wasControl, wasSpecifier, wasAsync, wasFnKw, wasDeclName, wasFnTypeParams, afterNewline := dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak
+		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
+		arrowEnd = false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
-			if !l.skipQuoted(ch) {
+			if !l.skipQuoted() {
 				last = tValue
 				break
 			}
@@ -230,8 +298,21 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			last = tValue
 		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
 			last = tValue
-		case ch == '<' && (typeMode || (last == tIdent && src[l.pos-1] > ' ')):
-			l.pos++ // generic type arguments, as in Array<{ ... }>
+		case ch == '<' && !l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
+			l.pos++ // angle-bracket type assertion or generic arrow in .ts
+			last, typeMode, angle = tTypeOp, true, angleAssert
+			angles++
+		case ch == '<' && (typeMode || typeAlias || c.typeExpr || (last == tIdent && src[l.pos-1] > ' ')):
+			l.pos++ // generic type arguments or type parameter list
+			if !typeMode {
+				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
+					angle = angleParams
+				} else {
+					angle = angleExpr
+				}
+			} else if angles == 0 && last == tTypeOp {
+				angle = angleFnType
+			}
 			last, typeMode = tTypeOp, true
 			angles++
 		case ch == '{':
@@ -243,14 +324,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			switch {
 			case declBody:
 				child = pending
-			case last == tArrow:
-				child = block
 			case last == tTypeOp || k == typeBody || (k == block && typeAlias) || c.typeExpr:
 				child = typeBody
 			case last == tDecl:
 				child = pattern
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
-				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign):
+				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
 				child = block
 			}
 			switch child {
@@ -258,15 +337,24 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 				childCtx = ctx{}
 			case object, pattern:
 				childCtx.typed = k == enumBody
+				if k == classBody {
+					childCtx.exported = false
+				}
 			case typeBody:
 				childCtx.typed = true
 			}
+			arrowBody := child == block && last == tArrow
+			exprBody := arrowBody || (k == block && inInit)
 			l.code(child, childCtx, false, '}')
 			last = tValue
 			if child == block || declBody {
-				typeMode = false
+				clearType()
 				if k == block {
-					endStmt()
+					if exprBody {
+						pending, arrowEnd = block, arrowBody
+					} else {
+						endStmt()
+					}
 				} else {
 					last, pending = tStmt, block
 				}
@@ -275,12 +363,16 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			l.pos++
 			childCtx := cur
 			childCtx.typed = cur.typed || k == enumBody
-			if typeMode && ch == '(' && last != tTypeOp {
-				typeMode, angles = false, 0 // a call such as foo<T>(...)
+			if typeMode && ch == '(' && last != tTypeOp && !(last == tGt && wasFnTypeParams) {
+				clearType() // a call such as foo<T>(...)
 			}
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
 			if ch == '(' {
-				l.code(paren, childCtx, wasRequire, ')')
+				prevBeforeParen := last
+				pk := l.code(paren, childCtx, wasRequire, ')')
+				arrowParams = !prevBeforeParen.endsExpr() || wasAsync
+				arrowUnambig = wasAsync || (prevBeforeParen != tGt && !prevBeforeParen.endsExpr() && pk == 2)
+				parenParamList = pk > 0 || wasFnTypeParams
 				last = tCloseParen
 				if wasControl {
 					last = tBlockKw // a statement follows, as in if (x) /re/.test(y)
@@ -292,11 +384,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 		case ch == ')' || ch == ']' || ch == '}':
 			if ch == closer {
 				l.pos++
-				return
+				if k == paren && last == tStart {
+					pKind = 2
+				}
+				return pKind
 			}
 			l.fail(fmt.Sprintf("unexpected %q", ch))
 			if closer != 0 {
-				return // let an enclosing region claim it
+				return 0 // let an enclosing region claim it
 			}
 			l.pos++
 		case isIdentStart(ch):
@@ -307,8 +402,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			prev := last
 			last = tIdent
 			if typeMode && !wasDot {
-				switch string(src[start:l.pos]) {
-				case "is", "keyof", "typeof", "extends", "infer", "readonly", "unique":
+				word := src[start:l.pos]
+				switch {
+				case string(word) == "extends":
+					if angles < 64 {
+						extendsMask |= 1 << angles
+					}
+					last = tTypeOp
+				case isTypeOpKeyword(word):
 					last = tTypeOp // a type follows, as in (x): x is { ... }
 				}
 			}
@@ -319,9 +420,21 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			if k == object && next == ':' {
 				break // object key
 			}
+			if k == block && next == ':' && ternary == 0 &&
+				(prev == tStart || prev == tStmt || prev == tBlockKw || (afterNewline && (prev.endsExpr() || prev == tGt))) {
+				caseLabel = true
+				break // statement label, not a type annotation
+			}
+			declName = wasFnKw ||
+				(k == classBody && (prev == tStart || prev == tStmt || prev == tIdent || (afterNewline && (prev.endsExpr() || prev == tGt)))) ||
+				(k == object && (prev == tStart || prev == tComma || wasAsync))
 			switch word := src[start:l.pos]; string(word) {
 			case "require":
 				require = true
+			case "async":
+				asyncKw = !prev.endsExpr()
+			case "function":
+				fnKw, declName = true, true
 			case "return", "typeof", "instanceof", "in", "of", "new", "delete", "throw",
 				"yield", "await", "extends", "keyof", "with":
 				last = tOp
@@ -376,6 +489,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			for l.pos < len(src) && isIdentPart(src[l.pos]) {
 				l.pos++
 			}
+			declName = k == classBody && (wasFnKw || last == tStart || last == tStmt || last == tIdent || (afterNewline && (last.endsExpr() || last == tGt)))
 			last = tIdent
 		case ch == '@' && k == block && l.decoratesExport():
 			l.pos++
@@ -390,7 +504,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			case ',':
 				last = tComma
 				if angles > 0 {
+					if angles < 64 {
+						extendsMask &^= 1 << angles
+					}
 					last, stayType = tTypeOp, true // next type argument
+				} else if k == paren && pKind == 0 {
+					pKind = 1
 				}
 			case ';':
 				last = tStmt
@@ -400,6 +519,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			case '.':
 				if next == '.' && l.peek(1) == '.' {
 					l.pos += 2
+					if k == paren && angles == 0 {
+						pKind = 2
+					}
 					last = tOp
 				} else {
 					dot, last, stayType = true, tOp, true
@@ -408,14 +530,29 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 				switch next {
 				case '>':
 					l.pos++
-					last = tArrow
+					if last == tCloseParen && (k == typeBody || (k == block && typeAlias) || c.typeExpr || angles > 0 ||
+						(typeMode && (!retType || parenParamList))) {
+						last, stayType = tTypeOp, true
+					} else {
+						last = tArrow
+					}
 				case '=':
 					for l.pos < len(src) && src[l.pos] == '=' {
 						l.pos++
 					}
 					last = tOp
 				default:
-					last = tAssign
+					if angles > 0 && angle >= angleParams {
+						if angles < 64 {
+							extendsMask &^= 1 << angles
+						}
+						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
+					} else {
+						if k == block && !typeAlias {
+							inInit = true
+						}
+						last = tAssign
+					}
 				}
 			case '?':
 				switch next {
@@ -425,21 +562,37 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 				case '?':
 					l.pos++
 					last = tOp
-				case ':', ')', ',', '=':
+				case ':', ')', ',', '=', ']':
+					if k == paren && angles == 0 {
+						pKind = 2
+					}
 					last = tOp // an optional TypeScript member
 				default:
-					ternary++
-					last = tOp
+					if typeMode && angles < 64 && extendsMask&(1<<angles) != 0 {
+						extendsMask &^= 1 << angles
+						condType++
+						last, stayType = tTypeOp, true
+					} else {
+						ternary++
+						last = tOp
+					}
 				}
 			case ':':
 				switch {
-				case ternary > 0:
+				case condType > 0 && typeMode:
+					condType--
+					last, stayType = tTypeOp, true
+				case ternary > 0 && !(last == tCloseParen && arrowParams && hasReturnTypeArrow(src, l.pos, arrowUnambig)):
 					ternary--
 					last = tOp
 				case caseLabel:
 					caseLabel = false
 					last = tStmt
 				case last == tCloseParen || k == paren || k == classBody || k == block || k == typeBody:
+					if k == paren && angles == 0 {
+						pKind = 2
+					}
+					retType = last == tCloseParen
 					last, stayType = tTypeOp, true // type annotation
 				default:
 					last = tOp
@@ -451,8 +604,32 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 					last = tOp
 				}
 			case '>':
-				last, stayType = tGt, true
+				if angles < 64 {
+					extendsMask &^= 1 << angles
+				}
 				angles = max(angles-1, 0)
+				if angles == 0 {
+					a := angle
+					angle = angleNone
+					switch a {
+					case angleAssert:
+						last = tOp
+					case angleExpr, angleParams:
+						last = tGt
+					case angleFnType:
+						fnTypeParams = true
+						last, stayType = tGt, true
+					default:
+						last, stayType = tGt, true
+					}
+				} else {
+					last, stayType = tGt, true
+				}
+			case '*':
+				fnKw = wasFnKw ||
+					(k == classBody && (last == tStart || last == tStmt || last == tIdent || (afterNewline && (last.endsExpr() || last == tGt)))) ||
+					(k == object && (last == tStart || last == tComma || wasAsync))
+				last = tOp
 			case '|', '&':
 				last, stayType = tTypeOp, typeMode
 				if next == ch || next == '=' {
@@ -473,13 +650,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
 			}
 			typeMode = typeMode && stayType || last == tTypeOp && stayType
 			if !typeMode {
-				angles = 0
+				clearType()
 			}
 		}
 	}
 	if closer != 0 {
 		l.fail("unexpected end of file")
 	}
+	return 0
 }
 
 // decoratesExport reports whether the decorators starting at the '@' at
@@ -499,21 +677,326 @@ func decoratorRun(src []byte, i int) (int, bool) {
 			i++
 		}
 		if i = skipTrivia(src, i); byteAt(src, i) == '(' {
-			for depth := 0; i < len(src); i++ {
-				if src[i] == '(' {
-					depth++
-				} else if src[i] == ')' {
-					if depth--; depth == 0 {
-						break
-					}
-				}
-			}
-			i++
+			i = skipBalanced(src, i, '(', ')', 0)
 		}
 		i = skipTrivia(src, i)
 	}
 	i = min(i, len(src))
 	return i, bytes.HasPrefix(src[i:], []byte("export")) && !isIdentPart(byteAt(src, i+6))
+}
+
+// skipBalanced skips a delimited group starting at src[i] == open, ignoring
+// strings, template literals, comments, and (for '<'..'>') '=>' arrows.
+// It returns the index immediately after the matching close byte, or len(src).
+func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
+	if nesting > 2000 {
+		return len(src)
+	}
+	for depth := 0; i < len(src); {
+		switch ch := src[i]; {
+		case ch == open:
+			depth++
+			i++
+		case ch == close:
+			i++
+			if depth--; depth == 0 {
+				return i
+			}
+		case open == '<' && ch == '=' && byteAt(src, i+1) == '>':
+			i += 2
+		case ch == '\'' || ch == '"':
+			i, _ = skipQuotedBytes(src, i)
+		case ch == '`':
+			i = skipTemplateBytes(src, i, nesting+1)
+		case ch == '/' && (byteAt(src, i+1) == '/' || byteAt(src, i+1) == '*'):
+			i = skipTrivia(src, i)
+		default:
+			i++
+		}
+	}
+	return len(src)
+}
+
+// skipQuotedBytes scans past a string literal starting at src[i]. It returns
+// the index after the closing quote (or the stopping newline / len(src)) and
+// whether the literal was closed.
+func skipQuotedBytes(src []byte, i int) (int, bool) {
+	q := src[i]
+	for i++; i < len(src); i++ {
+		switch src[i] {
+		case '\\':
+			if i++; byteAt(src, i) == '\r' && byteAt(src, i+1) == '\n' {
+				i++ // \ CRLF line continuation
+			}
+		case '\n':
+			return i, false
+		case q:
+			return i + 1, true
+		}
+	}
+	return len(src), false
+}
+
+// scanTemplate scans past a template literal starting at src[i] == '`'. For
+// each "${", onSubst receives the index of '{' and returns the index after the
+// matching '}'.
+func scanTemplate(src []byte, i int, onSubst func(openBrace int) int) (end int, hasSubst bool, ok bool) {
+	for i++; i < len(src); {
+		switch src[i] {
+		case '\\':
+			i = min(i+2, len(src))
+		case '`':
+			return i + 1, hasSubst, true
+		case '$':
+			if byteAt(src, i+1) == '{' {
+				hasSubst = true
+				i = onSubst(i + 1)
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return len(src), hasSubst, false
+}
+
+func skipTemplateBytes(src []byte, i int, nesting int) int {
+	if nesting > 2000 {
+		return len(src)
+	}
+	end, _, _ := scanTemplate(src, i, func(open int) int {
+		return skipBalanced(src, open, '{', '}', nesting+1)
+	})
+	return end
+}
+
+// isTypeOpKeyword reports whether word is a TypeScript type-position keyword
+// that introduces a following type (excluding "extends", which also starts a
+// conditional type).
+func isTypeOpKeyword(word []byte) bool {
+	switch string(word) {
+	case "is", "keyof", "typeof", "infer", "readonly", "unique", "new", "abstract", "asserts", "import":
+		return true
+	}
+	return false
+}
+
+// hasReturnTypeArrow reports whether the tokens starting at src[i] (just after
+// a ':' inside a ternary) form a TypeScript arrow return type followed by '=>'.
+// The scan is bounded so malformed or adversarial input stays linear.
+func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
+	s := src[:min(i+1024, len(src))]
+	cond := 0
+	sawExtends := false
+	lastWasTypeAtom := false
+	lastWasParamParen := false
+	lastWasGenericParams := false
+	atoms := 0
+	singleIdent := false
+	for {
+		i = skipTrivia(s, i)
+		if i >= len(s) {
+			return false
+		}
+		wasGenericParams := lastWasGenericParams
+		lastWasGenericParams = false
+		switch ch := s[i]; {
+		case ch == '=':
+			if byteAt(s, i+1) != '>' {
+				return false
+			}
+			i += 2
+			if !lastWasParamParen {
+				return !singleIdent || allowBareIdent
+			}
+			// Function-type arrow inside the return type (or an else-branch arrow):
+			// keep scanning for the outer runtime arrow.
+			lastWasParamParen, lastWasTypeAtom, sawExtends, singleIdent = false, false, false, false
+			atoms++
+		case ch == ';' || ch == ')' || ch == ']' || ch == '}' || ch == ',':
+			return false
+		case ch == '?':
+			if !sawExtends {
+				return false
+			}
+			sawExtends = false
+			cond++
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+			atoms++
+			i++
+		case ch == ':':
+			if cond == 0 {
+				return false
+			}
+			cond--
+			sawExtends = false
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+			atoms++
+			i++
+		case ch == '(':
+			if lastWasTypeAtom && !wasGenericParams {
+				return false
+			}
+			open := i
+			i = skipBalanced(s, i, '(', ')', 0)
+			if i > len(s) || s[i-1] != ')' {
+				return false
+			}
+			lastWasParamParen = wasGenericParams || looksLikeParamList(s, open, i)
+			lastWasTypeAtom = true
+			singleIdent = false
+			atoms++
+		case ch == '[':
+			i = skipBalanced(s, i, '[', ']', 0)
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case ch == '{':
+			if lastWasTypeAtom {
+				return false
+			}
+			i = skipBalanced(s, i, '{', '}', 0)
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case ch == '<':
+			lastWasGenericParams = !lastWasTypeAtom
+			i = skipBalanced(s, i, '<', '>', 0)
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case ch == '|' || ch == '&':
+			if byteAt(s, i+1) == ch || byteAt(s, i+1) == '=' {
+				return false
+			}
+			i++
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+			atoms++
+		case ch == '.':
+			if byteAt(s, i+1) == '.' {
+				return false
+			}
+			i++
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+			atoms++
+		case ch == '\'' || ch == '"':
+			if lastWasTypeAtom {
+				return false
+			}
+			i, _ = skipQuotedBytes(s, i)
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case ch == '`':
+			if lastWasTypeAtom {
+				return false
+			}
+			i = skipTemplateBytes(s, i, 0)
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case ch == '-':
+			if lastWasTypeAtom || !isDigit(byteAt(s, i+1)) {
+				return false
+			}
+			i++
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+			atoms++
+		case isDigit(ch):
+			if lastWasTypeAtom {
+				return false
+			}
+			for i < len(s) && (isIdentPart(s[i]) || s[i] == '.') {
+				i++
+			}
+			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
+			atoms++
+		case isIdentStart(ch):
+			start := i
+			for i < len(s) && isIdentPart(s[i]) {
+				i++
+			}
+			word := s[start:i]
+			switch {
+			case string(word) == "extends":
+				sawExtends = true
+				lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+				atoms++
+			case isTypeOpKeyword(word):
+				lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
+				atoms++
+			default:
+				if lastWasTypeAtom {
+					return false
+				}
+				singleIdent = atoms == 0
+				atoms++
+				lastWasParamParen, lastWasTypeAtom = false, true
+			}
+		default:
+			return false
+		}
+	}
+}
+
+// looksLikeParamList reports whether the parenthesized group src[open:closeAfter]
+// can be a function/arrow parameter list (empty (), rest ..., typed param :,
+// multiple params ',', optional param '?', or a single bare identifier).
+func looksLikeParamList(src []byte, open, closeAfter int) bool {
+	s := src[:closeAfter-1]
+	i := skipTrivia(s, open+1)
+	if i >= len(s) {
+		return true // empty ()
+	}
+	identCount := 0
+	other := false
+	cond := 0
+	for i < len(s) {
+		switch ch := s[i]; {
+		case ch == ':' && cond == 0:
+			return true
+		case ch == ':':
+			cond--
+			other = true
+			i++
+		case ch == ',':
+			return true
+		case ch == '.' && byteAt(s, i+1) == '.' && byteAt(s, i+2) == '.':
+			return true
+		case ch == '?':
+			next := byteAt(s, skipTrivia(s, i+1))
+			if next == 0 || next == ':' || next == ',' || next == '=' {
+				return true
+			}
+			cond++
+			other = true
+			i++
+		case ch == '(':
+			i = skipBalanced(s, i, '(', ')', 0)
+			other = true
+		case ch == '[':
+			i = skipBalanced(s, i, '[', ']', 0)
+			other = true
+		case ch == '{':
+			i = skipBalanced(s, i, '{', '}', 0)
+			other = true
+		case ch == '<':
+			i = skipBalanced(s, i, '<', '>', 0)
+			other = true
+		case ch == '\'' || ch == '"':
+			i, _ = skipQuotedBytes(s, i)
+			other = true
+		case ch == '`':
+			i = skipTemplateBytes(s, i, 0)
+			other = true
+		case isIdentStart(ch):
+			for i < len(s) && isIdentPart(s[i]) {
+				i++
+			}
+			identCount++
+		default:
+			other = true
+			i++
+		}
+		i = skipTrivia(s, i)
+	}
+	return identCount == 1 && !other
 }
 
 func (l *lexer) peek(offset int) byte { return byteAt(l.src, l.pos+offset) }
@@ -571,50 +1054,30 @@ func skipTrivia(src []byte, i int) int {
 }
 
 // skipQuoted moves past a string literal that starts at l.pos.
-func (l *lexer) skipQuoted(quote byte) bool {
-	for i := l.pos + 1; i < len(l.src); i++ {
-		switch l.src[i] {
-		case '\\':
-			if i++; byteAt(l.src, i) == '\r' && byteAt(l.src, i+1) == '\n' {
-				i++ // \ CRLF line continuation
-			}
-		case '\n':
-			l.fail("unterminated string")
-			l.pos = i
-			return false
-		case quote:
-			l.pos = i + 1
-			return true
-		}
+func (l *lexer) skipQuoted() bool {
+	end, ok := skipQuotedBytes(l.src, l.pos)
+	l.pos = end
+	if !ok {
+		l.fail("unterminated string")
 	}
-	l.fail("unterminated string")
-	l.pos = len(l.src)
-	return false
+	return ok
 }
 
 func (l *lexer) template(c ctx) {
 	start := l.pos
-	hasSubst := false
-	for l.pos++; l.pos < len(l.src); l.pos++ {
-		switch l.src[l.pos] {
-		case '\\':
-			l.pos++
-		case '`':
-			l.pos++
-			if !hasSubst {
-				l.emit(start, unquoteJS(string(l.src[start+1:l.pos-1]), '`'), false)
-			}
-			return
-		case '$':
-			if l.peek(1) == '{' {
-				hasSubst = true
-				l.pos += 2
-				l.code(subst, c, false, '}')
-				l.pos-- // the loop increment steps past the closing brace
-			}
-		}
+	end, hasSubst, ok := scanTemplate(l.src, start, func(open int) int {
+		l.pos = open + 1
+		l.code(subst, c, false, '}')
+		return l.pos
+	})
+	l.pos = end
+	if !ok {
+		l.fail("unterminated template")
+		return
 	}
-	l.fail("unterminated template")
+	if !hasSubst {
+		l.emit(start, unquoteJS(string(l.src[start+1:end-1]), '`'), false)
+	}
 }
 
 func (l *lexer) regex() {
@@ -660,16 +1123,7 @@ func (l *lexer) jsxElement(c ctx) bool {
 	}
 	name := src[nameStart:i]
 	if i = skipTrivia(src, i); byteAt(src, i) == '<' { // type arguments: <List<string> ...>
-		for depth, end := 0, min(i+512, len(src)); i < end; i++ {
-			if src[i] == '<' {
-				depth++
-			} else if src[i] == '>' {
-				if depth--; depth == 0 {
-					i++
-					break
-				}
-			}
-		}
+		i = skipBalanced(src[:min(i+512, len(src))], i, '<', '>', 0)
 	}
 	if next := skipTrivia(src, i); !strings.ContainsRune(">/{", rune(byteAt(src, next))) && !isIdentStart(byteAt(src, next)) ||
 		bytes.HasPrefix(src[next:], []byte("extends")) && byteAt(src, skipTrivia(src, next+7)) != '=' && next+7 < len(src) &&
