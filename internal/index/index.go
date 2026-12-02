@@ -1,3 +1,6 @@
+// Package index holds the translation values from en.json and answers three
+// questions about a normalized source literal: is it exactly a value, does it
+// fit an interpolation or plural pattern, and is it similar to a longer value.
 package index
 
 import (
@@ -10,14 +13,12 @@ import (
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/justasmonkev/i18n-string-check/internal/normalize"
 )
 
-// Detail explains why a pattern or similarity lookup reported a match. It is
-// embedded in Match, so its fields stay addressable as flat keys in Match
-// literals (Go 1.27 promoted fields in struct literals) and flat properties in
-// the JSON output.
+// Detail explains why a pattern or similarity lookup reported a match.
 type Detail struct {
 	Reason string  `json:"reason,omitempty"`
 	Score  float64 `json:"score,omitempty"`
@@ -37,52 +38,45 @@ type Match struct {
 
 type Index struct {
 	entries  map[string][]Match
-	patterns []patternMatch
-	all      []Match
-	sim      simIndex
+	patterns []pattern
+	// Patterns by the first byte of their literal prefix, else by the last
+	// byte of their literal suffix, else unbucketed, so a lookup only tries
+	// patterns that can match.
+	byFirst, byLast [256][]int
+	unbucketed      []int
+	similar         []similarEntry
+	// postings maps a word to the similar entries that contain it.
+	postings map[string][]int
+	// counts holds reusable per-entry shared-word counters for similarity lookups.
+	counts sync.Pool
 }
 
-// simIndex holds the similarity-matching data: tokens interned to dense ids,
-// an inverted index from token id to eligible entries, and pooled per-query
-// scratch buffers. Word overlap is computed by counting posting hits per
-// candidate instead of intersecting per-entry word-set maps, so a lookup
-// never iterates or hashes candidate word sets.
-type simIndex struct {
-	// entriesMeta is aligned with Index.all; tokenCount is zero for entries
-	// that are not similarity candidates.
-	entriesMeta []simEntryMeta
-	vocab       map[string]int32
-	// postings maps a token id to the similarity-eligible entries containing
-	// that token. Candidate discovery only walks tokens of length >= 3;
-	// shorter tokens are indexed so overlap counts stay exact.
-	postings [][]int32
-	scratch  sync.Pool
+type pattern struct {
+	match  Match
+	regexp *regexp.Regexp
+	// parts is the literal text around the placeholders. Every match starts
+	// with the first, ends with the last and contains the rest, which rules
+	// out almost every literal before the regexp runs.
+	parts []string
 }
 
-type simEntryMeta struct {
-	runeCount  int32
-	tokenCount int32
+func (p *pattern) matches(s string) bool {
+	last := len(p.parts) - 1
+	if !strings.HasPrefix(s, p.parts[0]) || !strings.HasSuffix(s, p.parts[last]) {
+		return false
+	}
+	for _, part := range p.parts[1:last] {
+		if !strings.Contains(s, part) {
+			return false
+		}
+	}
+	return p.regexp.MatchString(s)
 }
 
-// simScratch is the reusable per-query state. counts is indexed by entry:
-// 0 untouched, -1 rejected by the length filter, otherwise the number of
-// shared tokens so far. touched lists the entries to reset after the query.
-type simScratch struct {
-	counts    []int32
-	touched   []int32
-	longIDs   []int32
-	shortIDs  []int32
-	tokenSeen []uint32
-	epoch     uint32
-	unknown   []string
-}
-
-type patternMatch struct {
-	match   Match
-	pattern *regexp.Regexp
-	// prefix is the pattern's literal prefix, used to skip the regex engine
-	// for the common non-matching case.
-	prefix string
+type similarEntry struct {
+	match Match
+	runes int
+	words int
 }
 
 func Load(path string, minLength int) (*Index, error) {
@@ -94,714 +88,346 @@ func Load(path string, minLength int) (*Index, error) {
 }
 
 func FromBytes(content []byte, minLength int) (*Index, error) {
-	raw, err := parseTranslations(content)
-	if err != nil {
-		return nil, err
-	}
-
-	idx := &Index{entries: map[string][]Match{}, sim: simIndex{vocab: map[string]int32{}}}
-	// raw is sorted, so entries, patterns and match lists are built in the
-	// same order on every run and reports are reproducible.
-	for _, translation := range raw {
-		if normalize.TrimmedLength(translation.value) >= minLength {
-			idx.add(translation.key, translation.value)
-		}
-		idx.addPluralVariants(translation.key, translation.value, minLength)
-	}
-	idx.finalizeSimilarity()
-
-	return idx, nil
-}
-
-// finalizeSimilarity sizes the pooled query scratch to the finished index.
-// It must run after the last add.
-func (i *Index) finalizeSimilarity() {
-	entryCount := len(i.all)
-	vocabSize := len(i.sim.vocab)
-	i.sim.scratch.New = func() any {
-		return &simScratch{
-			counts:    make([]int32, entryCount),
-			tokenSeen: make([]uint32, vocabSize),
-		}
-	}
-}
-
-type translation struct {
-	key   string
-	value string
-}
-
-// parseTranslations flattens nested objects into dot-separated keys, sorted
-// by key then value. A literal dotted key and a nested path can flatten to
-// the same key ({"a.b": "x", "a": {"b": "y"}}); both values are kept, since
-// either one hardcoded in source is a translation leak.
-func parseTranslations(content []byte) ([]translation, error) {
 	var raw map[string]any
 	if err := json.Unmarshal(content, &raw); err != nil {
 		return nil, fmt.Errorf("malformed en.json: %w", err)
 	}
+	// Sorted, so match lists are in the same order on every run. A dotted key
+	// and a nested path can flatten to the same key; both values are kept.
+	var flat [][2]string
+	flatten("", raw, &flat)
+	slices.SortFunc(flat, func(a, b [2]string) int { return strings.Compare(a[0]+"\x00"+a[1], b[0]+"\x00"+b[1]) })
+	flat = slices.Compact(flat)
 
-	var flat []translation
-	flattenTranslations("", raw, &flat)
-	sort.Slice(flat, func(i, j int) bool {
-		if flat[i].key != flat[j].key {
-			return flat[i].key < flat[j].key
+	idx := &Index{entries: map[string][]Match{}, postings: map[string][]int{}}
+	idx.counts.New = func() any { return new([]int32) }
+	for _, kv := range flat {
+		if normalize.TrimmedLength(kv[1]) >= minLength {
+			idx.add(kv[0], kv[1])
 		}
-		return flat[i].value < flat[j].value
-	})
-	return slices.Compact(flat), nil
+		idx.addPluralVariants(kv[0], kv[1], minLength)
+	}
+	return idx, nil
 }
 
-func flattenTranslations(prefix string, raw map[string]any, flat *[]translation) {
+func flatten(prefix string, raw map[string]any, flat *[][2]string) {
 	for key, value := range raw {
-		path := key
 		if prefix != "" {
-			path = prefix + "." + key
+			key = prefix + "." + key
 		}
 		switch typed := value.(type) {
 		case string:
-			*flat = append(*flat, translation{key: path, value: typed})
+			*flat = append(*flat, [2]string{key, typed})
 		case map[string]any:
-			flattenTranslations(path, typed, flat)
-		default:
-			continue
+			flatten(key, typed, flat)
+		}
+	}
+}
+
+func (i *Index) add(key, value string) {
+	match := Match{Key: key, Value: value, NormalizedValue: normalize.Normalize(value)}
+	i.entries[match.NormalizedValue] = append(i.entries[match.NormalizedValue], match)
+	if runes, ok := similarityEligible(match.NormalizedValue); ok {
+		words := wordSet(match.NormalizedValue)
+		for _, word := range words {
+			i.postings[word] = append(i.postings[word], len(i.similar))
+		}
+		i.similar = append(i.similar, similarEntry{match: match, runes: runes, words: len(words)})
+	}
+	templates := icuPluralTemplates(value)
+	if templates == nil {
+		templates = []string{value}
+	}
+	for _, template := range templates {
+		if p, ok := compilePattern(template); ok {
+			p.match = match
+			first, last, n := p.parts[0], p.parts[len(p.parts)-1], len(i.patterns)
+			switch {
+			case first != "":
+				i.byFirst[first[0]] = append(i.byFirst[first[0]], n)
+			case last != "":
+				i.byLast[last[len(last)-1]] = append(i.byLast[last[len(last)-1]], n)
+			default:
+				i.unbucketed = append(i.unbucketed, n)
+			}
+			i.patterns = append(i.patterns, p)
 		}
 	}
 }
 
 // addPluralVariants indexes placeholder-free ICU plural branches ("=0 {No
 // items}", "one {One item}") for exact lookup. Branches with placeholders are
-// already covered by translation patterns.
-func (i *Index) addPluralVariants(key string, value string, minLength int) {
+// already covered by patterns.
+func (i *Index) addPluralVariants(key, value string, minLength int) {
 	for _, variant := range icuPluralTemplates(value) {
-		// variant keeps the branch body exactly as written so test mode can
-		// compare raw literals against it; only the lookup key is normalized.
-		if strings.ContainsAny(variant, "{}#") || normalize.TrimmedLength(variant) < minLength {
-			continue
-		}
 		normalized := normalize.Normalize(variant)
-		if normalized == "" {
+		if strings.ContainsAny(variant, "{}#") || normalize.TrimmedLength(variant) < minLength || normalized == "" {
 			continue
 		}
-		// Branches that differ only in case or spacing share a lookup bucket
-		// but are distinct exact values; drop only true duplicates.
-		if slices.ContainsFunc(i.entries[normalized], func(existing Match) bool {
-			return existing.Key == key && existing.Variant == variant
-		}) {
-			continue
-		}
-		i.entries[normalized] = append(i.entries[normalized], Match{
-			Key:             key,
-			Value:           value,
-			Variant:         variant,
-			NormalizedValue: normalized,
-		})
-	}
-}
-
-func (i *Index) add(key string, value string) {
-	normalized := normalize.Normalize(value)
-	index := int32(len(i.all))
-	match := Match{
-		Key:             key,
-		Value:           value,
-		NormalizedValue: normalized,
-	}
-	i.entries[normalized] = append(i.entries[normalized], match)
-	i.all = append(i.all, match)
-	var meta simEntryMeta
-	if runeCount, ok := similarityEligible(normalized); ok {
-		words := wordSet(normalized)
-		meta = simEntryMeta{runeCount: int32(runeCount), tokenCount: int32(len(words))}
-		for word := range words {
-			id, ok := i.sim.vocab[word]
-			if !ok {
-				id = int32(len(i.sim.postings))
-				i.sim.vocab[word] = id
-				i.sim.postings = append(i.sim.postings, nil)
-			}
-			i.sim.postings[id] = append(i.sim.postings[id], index)
-		}
-	}
-	i.sim.entriesMeta = append(i.sim.entriesMeta, meta)
-	for _, template := range translationPatternTemplates(value) {
-		pattern, prefix, ok := compileTranslationPattern(template)
-		if ok {
-			i.patterns = append(i.patterns, patternMatch{match: match, pattern: pattern, prefix: prefix})
+		// Branches differing only in case or spacing share a bucket but stay
+		// distinct exact values; only true duplicates are dropped.
+		if !slices.ContainsFunc(i.entries[normalized], func(m Match) bool { return m.Key == key && m.Variant == variant }) {
+			i.entries[normalized] = append(i.entries[normalized], Match{Key: key, Value: value, Variant: variant, NormalizedValue: normalized})
 		}
 	}
 }
 
-func (i *Index) Lookup(value string) []Match {
-	if i == nil {
-		return nil
-	}
-	return i.LookupNormalized(normalize.Normalize(value))
-}
-
-// LookupNormalized is Lookup for callers that already hold the normalized form,
-// avoiding a redundant re-normalization of the source literal.
-func (i *Index) LookupNormalized(normalized string) []Match {
-	if i == nil {
-		return nil
-	}
-	matches := i.entries[normalized]
-	if len(matches) == 0 {
-		return nil
-	}
-	copied := make([]Match, len(matches))
-	copy(copied, matches)
-	return copied
-}
-
+func (i *Index) Lookup(value string) []Match { return i.LookupNormalized(normalize.Normalize(value)) }
 func (i *Index) LookupPattern(value string) []Match {
-	if i == nil {
-		return nil
-	}
 	return i.LookupPatternNormalized(normalize.Normalize(value))
 }
-
-// LookupPatternNormalized is LookupPattern for callers that already hold the
-// normalized form.
-func (i *Index) LookupPatternNormalized(normalized string) []Match {
-	if i == nil {
-		return nil
-	}
-	var matches []Match
-	for _, candidate := range i.patterns {
-		if candidate.prefix != "" && !strings.HasPrefix(normalized, candidate.prefix) {
-			continue
-		}
-		if candidate.pattern.MatchString(normalized) {
-			match := candidate.match
-			match.Detail = Detail{
-				Reason: "translation-pattern",
-				Score:  1,
-				Why:    "source string matches the current translation pattern",
-			}
-			matches = append(matches, match)
-		}
-	}
-	return matches
-}
-
 func (i *Index) LookupSimilar(value string) []Match {
-	if i == nil {
-		return nil
-	}
 	return i.LookupSimilarNormalized(normalize.Normalize(value))
 }
 
-// LookupSimilarNormalized is LookupSimilar for callers that already hold the
-// normalized form.
-func (i *Index) LookupSimilarNormalized(normalized string) []Match {
-	if i == nil {
-		return nil
-	}
-	queryRunes, ok := similarityEligible(normalized)
-	if !ok {
-		return nil
-	}
-	scratch := i.sim.scratch.Get().(*simScratch)
-	scratch.collectQueryTokens(normalized, i.sim.vocab)
-	// Without a shared token of length >= 3 there can be no candidates, so
-	// most non-translation strings stop here before any counting work.
-	if len(scratch.longIDs) == 0 {
-		i.sim.scratch.Put(scratch)
-		return nil
-	}
-	queryTokens := len(scratch.longIDs) + len(scratch.shortIDs) + countUnique(scratch.unknown)
+// LookupNormalized returns the exact matches; callers must not modify them.
+func (i *Index) LookupNormalized(normalized string) []Match { return i.entries[normalized] }
 
-	// Discovery walks the postings of tokens with length >= 3, counting
-	// shared tokens per entry; the length-ratio filter runs once per entry
-	// on first touch. Short-token postings then top up the counts of already
-	// discovered candidates so overlap ratios match full word-set
-	// intersection.
-	for _, id := range scratch.longIDs {
-		for _, entry := range i.sim.postings[id] {
-			switch count := scratch.counts[entry]; {
-			case count > 0:
-				scratch.counts[entry] = count + 1
-			case count == 0:
-				if likelySimilarLength(queryRunes, int(i.sim.entriesMeta[entry].runeCount)) {
-					scratch.counts[entry] = 1
-				} else {
-					scratch.counts[entry] = -1
-				}
-				scratch.touched = append(scratch.touched, entry)
-			}
-		}
+func (i *Index) LookupPatternNormalized(normalized string) []Match {
+	if normalized == "" {
+		return nil
 	}
-	for _, id := range scratch.shortIDs {
-		for _, entry := range i.sim.postings[id] {
-			if scratch.counts[entry] > 0 {
-				scratch.counts[entry]++
-			}
-		}
-	}
-
+	candidates := slices.Concat(i.byFirst[normalized[0]], i.byLast[normalized[len(normalized)-1]], i.unbucketed)
+	slices.Sort(candidates) // keep en.json order
 	var matches []Match
-	for _, entry := range scratch.touched {
-		shared := scratch.counts[entry]
-		scratch.counts[entry] = 0
-		if shared <= 0 {
-			continue
-		}
-		match := i.all[entry]
-		if normalized == match.NormalizedValue {
-			continue
-		}
-		meta := i.sim.entriesMeta[entry]
-		denominator := max(int(meta.tokenCount), queryTokens)
-		overlap := float64(shared) / float64(denominator)
-		details, ok := similarityDetails(normalized, queryRunes, match.NormalizedValue, int(meta.runeCount), overlap)
-		if ok {
-			match.Detail = details
+	for _, n := range candidates {
+		if p := &i.patterns[n]; p.matches(normalized) {
+			match := p.match
+			match.Detail = Detail{Reason: "translation-pattern", Score: 1, Why: "source string matches the current translation pattern"}
 			matches = append(matches, match)
 		}
-	}
-	scratch.touched = scratch.touched[:0]
-	i.sim.scratch.Put(scratch)
-
-	sort.Slice(matches, func(i, j int) bool {
-		if matches[i].Score != matches[j].Score {
-			return matches[i].Score > matches[j].Score
-		}
-		if matches[i].Key != matches[j].Key {
-			return matches[i].Key < matches[j].Key
-		}
-		return matches[i].Value < matches[j].Value
-	})
-	if len(matches) > 3 {
-		matches = matches[:3]
 	}
 	return matches
 }
 
-// collectQueryTokens splits the query into the tokens wordSet would produce.
-// Tokens known to the index vocabulary are deduplicated into longIDs/shortIDs
-// (split at the 3-byte candidate-discovery cutoff); unknown tokens are stashed
-// in unknown, still with duplicates, for the overlap denominator count.
-func (s *simScratch) collectQueryTokens(normalized string, vocab map[string]int32) {
-	s.epoch++
-	s.longIDs = s.longIDs[:0]
-	s.shortIDs = s.shortIDs[:0]
-	s.unknown = s.unknown[:0]
-	appendToken := func(token string) {
-		if id, ok := vocab[token]; ok {
-			if s.tokenSeen[id] == s.epoch {
-				return
-			}
-			s.tokenSeen[id] = s.epoch
-			if len(token) >= 3 {
-				s.longIDs = append(s.longIDs, id)
-			} else {
-				s.shortIDs = append(s.shortIDs, id)
-			}
-			return
-		}
-		s.unknown = append(s.unknown, token)
-	}
-	start := -1
-	for i, r := range normalized {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if start < 0 {
-				start = i
-			}
-			continue
-		}
-		if start >= 0 {
-			appendToken(normalized[start:i])
-			start = -1
-		}
-	}
-	if start >= 0 {
-		appendToken(normalized[start:])
-	}
-}
-
-// countUnique counts distinct strings in linear time. Query tokens come from
-// source files and can be attacker-controlled, so avoid nested scans that let
-// large literals force quadratic work during similarity pre-scans.
-func countUnique(tokens []string) int {
-	if len(tokens) == 0 {
-		return 0
-	}
-	seen := make(map[string]struct{}, len(tokens))
-	for _, token := range tokens {
-		seen[token] = struct{}{}
-	}
-	return len(seen)
-}
-
-func likelySimilarLength(aLen int, bLen int) bool {
-	if aLen == 0 || bLen == 0 {
-		return false
-	}
-	shorter, longer := aLen, bLen
-	if shorter > longer {
-		shorter, longer = longer, shorter
-	}
-	// Integer form of shorter/longer >= 0.5, avoiding the division.
-	return 2*shorter >= longer
-}
-
-func translationPatternTemplates(value string) []string {
-	plurals := icuPluralTemplates(value)
-	if len(plurals) > 0 {
-		return plurals
-	}
-	return []string{value}
-}
-
-// compileTranslationPattern also returns the pattern's literal prefix (the
-// normalized text before the first placeholder), which the lookup uses to
-// skip the regex engine. It is computed here because
-// regexp.(*Regexp).LiteralPrefix returns an empty prefix for anchored
-// patterns, which would disable that guard.
-func compileTranslationPattern(template string) (*regexp.Regexp, string, bool) {
-	normalized := normalize.Normalize(template)
-	var out strings.Builder
-	var prefix strings.Builder
-	prefixDone := false
-	out.WriteString("^")
-	placeholderCount := 0
-	literalCount := 0
-	for i := 0; i < len(normalized); i++ {
-		switch normalized[i] {
-		case '{':
-			end := strings.IndexByte(normalized[i+1:], '}')
-			if end < 0 {
-				out.WriteString(regexp.QuoteMeta(normalized[i : i+1]))
-				if !prefixDone {
-					prefix.WriteByte(normalized[i])
-				}
-				literalCount++
-				continue
-			}
-			content := normalized[i+1 : i+1+end]
-			if content == "" || strings.Contains(content, ",") || strings.ContainsAny(content, "{}") {
-				return nil, "", false
-			}
-			out.WriteString(".+")
-			prefixDone = true
-			placeholderCount++
-			i += end + 1
-		case '#':
-			out.WriteString(`\d+`)
-			prefixDone = true
-			placeholderCount++
-		default:
-			out.WriteString(regexp.QuoteMeta(normalized[i : i+1]))
-			if !prefixDone {
-				prefix.WriteByte(normalized[i])
-			}
-			if isPatternLiteral(normalized[i]) {
-				literalCount++
-			}
-		}
-	}
-	out.WriteString("$")
-	if placeholderCount == 0 || literalCount < 3 {
-		return nil, "", false
-	}
-	pattern, err := regexp.Compile(out.String())
-	if err != nil {
-		return nil, "", false
-	}
-	return pattern, prefix.String(), true
-}
-
-func isPatternLiteral(char byte) bool {
-	return (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9')
-}
-
-// icuPluralTemplates returns the branch bodies of an ICU plural value
-// exactly as written (case and whitespace preserved): category branches
-// (one {...}) and exact-value branches (=0 {...}). ICU keywords are
-// case-sensitive, so "One {" is text, not a selector.
-func icuPluralTemplates(value string) []string {
-	if !strings.Contains(value, "plural") && !strings.Contains(value, "selectordinal") {
+// LookupSimilarNormalized returns up to three longer translation values that
+// the literal likely is an older copy of. Candidates share at least one word
+// of three or more bytes; word overlap counts every shared word.
+func (i *Index) LookupSimilarNormalized(normalized string) []Match {
+	runes, ok := similarityEligible(normalized)
+	if !ok {
 		return nil
 	}
-	// Only text after a real ICU header ("{count, plural," or
-	// "{n, selectordinal,") holds branches; prose that merely contains the
-	// word "plural" is not split into fake branches.
+	words := wordSet(normalized)
+	counts := i.counts.Get().(*[]int32)
+	if len(*counts) < len(i.similar) {
+		*counts = make([]int32, len(i.similar))
+	}
+	shared := (*counts)[:len(i.similar)]
+	var touched []int
+	for _, word := range words {
+		if len(word) >= 3 {
+			for _, entry := range i.postings[word] {
+				if shared[entry] == 0 {
+					touched = append(touched, entry)
+				}
+				shared[entry]++
+			}
+		}
+	}
+	for _, word := range words {
+		if len(word) < 3 {
+			for _, entry := range i.postings[word] {
+				if shared[entry] > 0 {
+					shared[entry]++
+				}
+			}
+		}
+	}
+	var matches []Match
+	for _, e := range touched {
+		count := shared[e]
+		shared[e] = 0
+		entry := i.similar[e]
+		if !likelySimilarLength(runes, entry.runes) || normalized == entry.match.NormalizedValue {
+			continue
+		}
+		overlap := float64(count) / float64(max(entry.words, len(words)))
+		if detail, ok := similarityDetails(normalized, runes, entry.match.NormalizedValue, entry.runes, overlap); ok {
+			match := entry.match
+			match.Detail = detail
+			matches = append(matches, match)
+		}
+	}
+	i.counts.Put(counts)
+	sort.Slice(matches, func(a, b int) bool {
+		x, y := matches[a], matches[b]
+		if x.Score != y.Score {
+			return x.Score > y.Score
+		}
+		return x.Key < y.Key || (x.Key == y.Key && x.Value < y.Value)
+	})
+	return matches[:min(len(matches), 3)]
+}
+
+// HasExactValue reports whether value is exactly a matched translation, or
+// exactly the plural branch a variant match came from.
+func HasExactValue(matches []Match, value string) bool {
+	return slices.ContainsFunc(matches, func(m Match) bool {
+		return m.Value == value || (m.Variant != "" && m.Variant == value)
+	})
+}
+
+// compilePattern turns an interpolation template into an anchored regexp:
+// {name} matches any text and # any number.
+func compilePattern(template string) (pattern, bool) {
+	normalized := normalize.Normalize(template)
+	var out, part strings.Builder
+	var parts []string
+	literals := 0
+	for i := 0; i < len(normalized); i++ {
+		c, end := normalized[i], -1
+		if c == '{' {
+			end = strings.IndexByte(normalized[i+1:], '}')
+		}
+		switch {
+		case end >= 0:
+			name := normalized[i+1 : i+1+end]
+			if name == "" || strings.ContainsAny(name, ",{}") {
+				return pattern{}, false
+			}
+			out.WriteString(".+")
+			parts = append(parts, part.String())
+			part.Reset()
+			i += end + 1
+		case c == '#':
+			out.WriteString(`\d+`)
+			parts = append(parts, part.String())
+			part.Reset()
+		default:
+			out.WriteString(regexp.QuoteMeta(normalized[i : i+1]))
+			part.WriteByte(c)
+			if c == '{' || ('a' <= c && c <= 'z') || ('0' <= c && c <= '9') {
+				literals++
+			}
+		}
+	}
+	if len(parts) == 0 || literals < 3 {
+		return pattern{}, false
+	}
+	re, err := regexp.Compile("^" + out.String() + "$")
+	return pattern{regexp: re, parts: append(parts, part.String())}, err == nil
+}
+
+// icuPluralHeader accepts named ({count, plural,), numbered ({0, plural,)
+// and non-ASCII ({数量, plural,) arguments with any whitespace around the
+// separators. The required ", plural," keeps prose from matching.
+var icuPluralHeader = regexp.MustCompile(`\{\s*[^\s{},]+\s*,\s*(?:plural|selectordinal)\s*,`)
+
+// icuPluralTemplates returns the branch bodies of an ICU plural value
+// exactly as written: category branches (one {...}) and exact-value branches
+// (=0 {...}). ICU keywords are case-sensitive, so "One {" is text.
+func icuPluralTemplates(value string) []string {
 	header := icuPluralHeader.FindStringIndex(value)
 	if header == nil {
 		return nil
 	}
 	var templates []string
 	for i := header[1]; i < len(value); {
-		for i < len(value) && !isWordStart(value[i]) && value[i] != '=' {
+		for i < len(value) && !isASCIILetter(value[i]) && value[i] != '=' {
 			i++
 		}
 		start := i
 		if i < len(value) && value[i] == '=' {
-			i++
-			for i < len(value) && value[i] >= '0' && value[i] <= '9' {
-				i++
+			for i++; i < len(value) && '0' <= value[i] && value[i] <= '9'; i++ {
 			}
 			if i == start+1 {
 				continue
 			}
 		} else {
-			for i < len(value) && isWordPart(value[i]) {
+			for i < len(value) && (isASCIILetter(value[i]) || value[i] == '_') {
 				i++
 			}
-			if start == i {
-				continue
-			}
-			if !isPluralCategory(value[start:i]) {
+			switch value[start:i] {
+			case "zero", "one", "two", "few", "many", "other":
+			default:
 				continue
 			}
 		}
-		for i < len(value) && isICUSpace(value[i]) {
+		for i < len(value) && (value[i] == ' ' || ('\t' <= value[i] && value[i] <= '\r')) {
 			i++
 		}
 		if i >= len(value) || value[i] != '{' {
 			continue
 		}
-		body, next, ok := balancedBraces(value, i)
-		if ok {
-			templates = append(templates, body)
-			i = next
+		for depth, j := 0, i; j < len(value); j++ {
+			if value[j] == '{' {
+				depth++
+			} else if value[j] == '}' {
+				if depth--; depth == 0 {
+					templates = append(templates, value[i+1:j])
+					i = j + 1
+					break
+				}
+			}
 		}
 	}
 	return templates
 }
 
-// icuPluralHeader accepts named ({count, plural,), numbered ({0, plural,)
-// and non-ASCII ({数量, plural,) arguments with any whitespace around the
-// separators. ICU argument names exclude only syntax and whitespace, so any
-// run without whitespace, braces or commas is accepted; the required
-// ", plural," / ", selectordinal," keeps prose from matching.
-var icuPluralHeader = regexp.MustCompile(`\{\s*[^\s{},]+\s*,\s*(?:plural|selectordinal)\s*,`)
-
-func isICUSpace(char byte) bool {
-	return char == ' ' || ('\t' <= char && char <= '\r')
-}
-
-func balancedBraces(value string, start int) (string, int, bool) {
-	depth := 0
-	for i := start; i < len(value); i++ {
-		switch value[i] {
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return value[start+1 : i], i + 1, true
-			}
-		}
-	}
-	return "", start, false
-}
-
-func isPluralCategory(value string) bool {
-	switch value {
-	case "zero", "one", "two", "few", "many", "other":
-		return true
-	default:
-		return false
-	}
-}
-
-func isWordStart(char byte) bool {
-	return (char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z')
-}
-
-func isWordPart(char byte) bool {
-	return isWordStart(char) || char == '_'
-}
-
-// HasExactValue reports whether value is exactly a matched translation, or
-// exactly the plural branch a variant match came from.
-func HasExactValue(matches []Match, value string) bool {
-	for _, match := range matches {
-		if match.Value == value || (match.Variant != "" && match.Variant == value) {
-			return true
-		}
-	}
-	return false
-}
+func isASCIILetter(c byte) bool { return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') }
 
 // similarityEligible reports whether a value is long enough for similarity
-// matching (>= 24 runes and >= 5 whitespace fields) and returns its rune
-// count.
+// matching (>= 24 runes and >= 5 words) and returns its rune count.
 func similarityEligible(value string) (int, bool) {
-	runeCount, fieldCount := similarityStats(value)
-	if runeCount < 24 || fieldCount < 5 {
-		return 0, false
-	}
-	return runeCount, true
+	runes := utf8.RuneCountInString(value)
+	return runes, runes >= 24 && len(strings.Fields(value)) >= 5
 }
 
-// similarityStats counts runes and whitespace-separated fields in one pass,
-// matching utf8.RuneCountInString plus len(strings.Fields(value)). ASCII
-// input, the overwhelmingly common case, is handled byte-wise without rune
-// decoding.
-func similarityStats(value string) (int, int) {
-	runeCount := 0
-	count := 0
-	inField := false
-	for i := 0; i < len(value); i++ {
-		b := value[i]
-		if b >= 0x80 {
-			return similarityStatsRunes(value)
-		}
-		runeCount++
-		if b == ' ' || ('\t' <= b && b <= '\r') {
-			inField = false
-			continue
-		}
-		if !inField {
-			inField = true
-			count++
-		}
-	}
-	return runeCount, count
+func likelySimilarLength(a, b int) bool {
+	return a > 0 && b > 0 && 2*min(a, b) >= max(a, b)
 }
 
-func similarityStatsRunes(value string) (int, int) {
-	runeCount := 0
-	count := 0
-	inField := false
-	for _, r := range value {
-		runeCount++
-		if unicode.IsSpace(r) {
-			inField = false
-			continue
-		}
-		if !inField {
-			inField = true
-			count++
-		}
-	}
-	return runeCount, count
-}
-
-// similarityDetails reports how similar query a is to candidate b. Both sides
-// are already known to be similarity candidates, rune counts are precomputed,
-// and the word overlap ratio was already derived from posting counts. The
-// expensive Levenshtein distance only runs when the cheap word-overlap and
-// length-ratio bounds show its threshold is still reachable: the edit
-// similarity can never exceed shorterLen/longerLen.
+// similarityDetails reports how similar query a is to candidate b. The
+// Levenshtein distance only runs when its threshold is still reachable: edit
+// similarity can never exceed shorter/longer.
 func similarityDetails(a string, aRunes int, b string, bRunes int, wordOverlap float64) (Detail, bool) {
 	shorter, longer := a, b
-	shorterLen, longerLen := aRunes, bRunes
-	bIsLonger := true
+	ratio := float64(min(aRunes, bRunes)) / float64(max(aRunes, bRunes))
+	where := "source string is contained in the current translation value; "
 	if aRunes > bRunes {
 		shorter, longer = b, a
-		shorterLen, longerLen = bRunes, aRunes
-		bIsLonger = false
+		where = "current translation value is contained in the source string; "
 	}
-	lengthRatio := float64(shorterLen) / float64(longerLen)
-	if lengthRatio >= 0.65 && strings.Contains(longer, shorter) {
-		score := max(wordOverlap, lengthRatio)
-		why := fmt.Sprintf("%d%% word overlap", percent(wordOverlap))
-		if bIsLonger {
-			why = "source string is contained in the current translation value; " + why
-		} else {
-			why = "current translation value is contained in the source string; " + why
-		}
-		return Detail{
-			Reason: "contained-substring",
-			Score:  score,
-			Why:    why,
-		}, true
+	if ratio >= 0.65 && strings.Contains(longer, shorter) {
+		return Detail{Reason: "contained-substring", Score: max(wordOverlap, ratio), Why: fmt.Sprintf("%s%d%% word overlap", where, percent(wordOverlap))}, true
 	}
-	if wordOverlap >= 0.5 && lengthRatio >= 0.78 {
-		editSimilarity := levenshteinRatio(a, b)
-		if editSimilarity >= 0.78 {
-			return Detail{
-				Reason: "edit-similarity",
-				Score:  editSimilarity,
-				Why:    fmt.Sprintf("%d%% edit similarity with %d%% word overlap", percent(editSimilarity), percent(wordOverlap)),
-			}, true
+	if wordOverlap >= 0.5 && ratio >= 0.78 {
+		if edit := levenshteinRatio(a, b); edit >= 0.78 {
+			return Detail{Reason: "edit-similarity", Score: edit, Why: fmt.Sprintf("%d%% edit similarity with %d%% word overlap", percent(edit), percent(wordOverlap))}, true
 		}
 	}
 	if wordOverlap >= 0.7 {
-		return Detail{
-			Reason: "word-overlap",
-			Score:  wordOverlap,
-			Why:    fmt.Sprintf("%d%% word overlap", percent(wordOverlap)),
-		}, true
+		return Detail{Reason: "word-overlap", Score: wordOverlap, Why: fmt.Sprintf("%d%% word overlap", percent(wordOverlap))}, true
 	}
 	return Detail{}, false
 }
 
-func wordSet(value string) map[string]bool {
-	out := map[string]bool{}
-	start := -1
-	for i, r := range value {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			if start < 0 {
-				start = i
-			}
-			continue
-		}
-		if start >= 0 {
-			out[value[start:i]] = true
-			start = -1
-		}
-	}
-	if start >= 0 {
-		out[value[start:]] = true
-	}
-	return out
+// wordSet returns the distinct words of value.
+func wordSet(value string) []string {
+	words := strings.FieldsFunc(value, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	slices.Sort(words)
+	return slices.Compact(words)
 }
 
-func levenshteinRatio(a string, b string) float64 {
-	aRunes := []rune(a)
-	bRunes := []rune(b)
-	maxLen := max(len(bRunes), len(aRunes))
-	if maxLen == 0 {
-		return 1
-	}
-	return 1 - float64(levenshteinDistance(aRunes, bRunes))/float64(maxLen)
-}
-
-func levenshteinDistance(a []rune, b []rune) int {
-	if len(a) == 0 {
-		return len(b)
-	}
-	if len(b) == 0 {
-		return len(a)
-	}
-
-	previous := make([]int, len(b)+1)
-	current := make([]int, len(b)+1)
+func levenshteinRatio(a, b string) float64 {
+	ar, br := []rune(a), []rune(b)
+	previous, current := make([]int, len(br)+1), make([]int, len(br)+1)
 	for j := range previous {
 		previous[j] = j
 	}
-
-	for i := 1; i <= len(a); i++ {
+	for i := 1; i <= len(ar); i++ {
 		current[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 0
-			if a[i-1] != b[j-1] {
-				cost = 1
+		for j := 1; j <= len(br); j++ {
+			cost := 1
+			if ar[i-1] == br[j-1] {
+				cost = 0
 			}
-			current[j] = min(
-				previous[j]+1,
-				current[j-1]+1,
-				previous[j-1]+cost,
-			)
+			current[j] = min(previous[j]+1, current[j-1]+1, previous[j-1]+cost)
 		}
 		previous, current = current, previous
 	}
-
-	return previous[len(b)]
+	return 1 - float64(previous[len(br)])/float64(max(len(ar), len(br), 1))
 }
 
-func percent(score float64) int {
-	return int(score*100 + 0.5)
-}
-
-func (i *Index) Len() int {
-	if i == nil {
-		return 0
-	}
-	return len(i.entries)
-}
+func percent(score float64) int { return int(score*100 + 0.5) }

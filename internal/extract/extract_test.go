@@ -183,14 +183,57 @@ func TestBracedUnicodeEscapesAllowLeadingZeros(t *testing.T) {
 	}
 }
 
-// TestMalformedBracedEscapesScanLinearly guards against a pre-scan DoS: a
-// comment full of "\u{" used to make every escape search the whole rest of
-// the file for "}", which is quadratic in file size.
+// TestMalformedBracedEscapesScanLinearly guards against a DoS: a string full
+// of "\u{" used to make every escape search the whole rest of the file for
+// "}", which is quadratic in file size.
 func TestMalformedBracedEscapesScanLinearly(t *testing.T) {
-	src := []byte("// \"" + strings.Repeat(`\u{`, 200000) + "\"\n")
+	src := []byte("x = \"" + strings.Repeat(`\u{`, 200000) + "\"\n")
 	start := time.Now()
-	HasCandidateMatch("dos.ts", src, 1, func(string) bool { return false })
+	BytesFiltered("dos.ts", src, 1, func(string) bool { return false })
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("pre-scan of %d bytes took %v; want linear time", len(src), elapsed)
+		t.Fatalf("scan of %d bytes took %v; want linear time", len(src), elapsed)
 	}
+}
+
+// TestScanIsLinear feeds inputs that make naive lookahead quadratic.
+func TestScanIsLinear(t *testing.T) {
+	for name, src := range map[string]string{
+		"line comments": "x\n" + strings.Repeat("// comment\n", 200000),
+		"blank lines":   "x" + strings.Repeat("\n", 1000000),
+		"open tags":     strings.Repeat("a = <b<c ", 50000),
+		"decorators":    strings.Repeat("@d(\n", 50000),
+		"brackets":      strings.Repeat("([{", 300) + strings.Repeat("x", 100000),
+	} {
+		start := time.Now()
+		BytesFiltered("linear.tsx", []byte(src), 1, func(string) bool { return false })
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Errorf("%s: scan took %v; want linear time", name, elapsed)
+		}
+	}
+}
+
+// FuzzBytes checks that arbitrary input never panics and every literal points
+// inside the file.
+func FuzzBytes(f *testing.F) {
+	for _, seed := range []string{
+		`const a = <p>Terms and conditions &amp; privacy</p>;`,
+		`const a = <List<string> title="Hi there">{x}</List>;`,
+		"const a = `x ${`inner ${'deep'}`} y`; const b = /re[/]x/g;",
+		`@Component({ selector: "x" }) export class A { m(): Promise<{ a: "b" }> { return "c" } }`,
+		`type T = { a: "x" } | Extract<U, { kind: "y" }>; enum E { A = "z", "B" }`,
+		"const { 'k': v } = o; import x, { y } from \"z\"; export * from 'w'",
+	} {
+		f.Add(seed)
+	}
+	f.Fuzz(func(t *testing.T, source string) {
+		for _, path := range []string{"fuzz.tsx", "fuzz.ts"} {
+			literals, _ := Bytes(path, []byte(source), 1)
+			lines := strings.Count(source, "\n") + 1
+			for _, literal := range literals {
+				if literal.Line < 1 || literal.Line > lines || literal.Column < 1 {
+					t.Fatalf("%s: literal %#v outside the file", path, literal)
+				}
+			}
+		}
+	})
 }

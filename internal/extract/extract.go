@@ -1,22 +1,22 @@
+// Package extract finds the strings in JavaScript and TypeScript source that
+// a user could see: string literals, substitution-free template literals and
+// JSX text.
+//
+// It is a single-pass lexer, not a parser. It tracks just enough structure
+// (brackets, statements and JSX elements) to skip strings that are never UI
+// text: object keys, TypeScript type members, import/export statements,
+// require() paths and non-visible JSX attributes.
 package extract
 
 import (
 	"bytes"
-	"context"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
-
-	sitter "github.com/smacker/go-tree-sitter"
-	"github.com/smacker/go-tree-sitter/javascript"
-	"github.com/smacker/go-tree-sitter/typescript/tsx"
-	"github.com/smacker/go-tree-sitter/typescript/typescript"
 
 	"github.com/justasmonkev/i18n-string-check/internal/normalize"
 )
@@ -33,419 +33,866 @@ type Literal struct {
 	Raw string `json:"-"`
 }
 
-func File(path string, minLength int) ([]Literal, error) {
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	return Bytes(path, content, minLength)
-}
-
-// MatchFunc reports whether a normalized literal is worth keeping. It lets
-// callers that only care about literals matching an index skip the expensive
-// per-literal context filters (cgo ancestor walks) for everything else.
+// MatchFunc reports whether a normalized literal is worth keeping.
 type MatchFunc func(normalized string) bool
 
-var parserPool = sync.Pool{
-	New: func() any { return sitter.NewParser() },
-}
-
-var queryCursorPool = sync.Pool{
-	New: func() any { return sitter.NewQueryCursor() },
-}
-
 const ignoreMarker = "i18n-string-check-ignore"
-
-type literalKind int
-
-const (
-	kindString literalKind = iota
-	kindTemplate
-	kindJSXText
-)
-
-// nodeClass groups the node types the context filters care about. Classifying
-// by numeric symbol id (one cgo call) replaces Node.Type(), which crosses cgo
-// and allocates a Go string on every call.
-type nodeClass uint8
-
-const (
-	classNone nodeClass = iota
-	classPair
-	classArguments
-	classCallExpression
-	classTypeKey
-	classImportExport
-	classJSXAttribute
-	classJSXElement
-	classObject
-	classScopeStop
-	classTemplateSubstitution
-	classAttributeName
-)
-
-var classByName = map[string]nodeClass{
-	"pair":                     classPair,
-	"arguments":                classArguments,
-	"call_expression":          classCallExpression,
-	"property_signature":       classTypeKey,
-	"method_signature":         classTypeKey,
-	"enum_assignment":          classTypeKey,
-	"import_statement":         classImportExport,
-	"export_statement":         classImportExport,
-	"jsx_attribute":            classJSXAttribute,
-	"jsx_element":              classJSXElement,
-	"jsx_self_closing_element": classJSXElement,
-	"object":                   classObject,
-	"statement_block":          classScopeStop,
-	"program":                  classScopeStop,
-	"template_substitution":    classTemplateSubstitution,
-	"property_identifier":      classAttributeName,
-	"identifier":               classAttributeName,
-	"nested_identifier":        classAttributeName,
-}
-
-// langSupport holds the per-language pieces of the hot path: a precompiled
-// query that finds candidate literal nodes inside C tree-sitter code (one cgo
-// crossing per candidate instead of several per AST node), and a symbol-id to
-// nodeClass table for cheap ancestor classification.
-type langSupport struct {
-	query *sitter.Query
-	// kinds maps a query capture index to the literal kind it captures,
-	// avoiding a cgo Node.Type() call per candidate.
-	kinds   []literalKind
-	classes []nodeClass
-}
-
-func newLangSupport(lang *sitter.Language) (*langSupport, error) {
-	const withJSX = "(string) @string\n(template_string) @template\n(jsx_text) @jsxtext"
-	const withoutJSX = "(string) @string\n(template_string) @template"
-	query, err := sitter.NewQuery([]byte(withJSX), lang)
-	if err != nil {
-		// Grammars without JSX support (plain TypeScript) reject jsx_text.
-		query, err = sitter.NewQuery([]byte(withoutJSX), lang)
-		if err != nil {
-			return nil, err
-		}
-	}
-	ls := &langSupport{query: query}
-	for i := uint32(0); i < query.CaptureCount(); i++ {
-		switch query.CaptureNameForId(i) {
-		case "string":
-			ls.kinds = append(ls.kinds, kindString)
-		case "template":
-			ls.kinds = append(ls.kinds, kindTemplate)
-		case "jsxtext":
-			ls.kinds = append(ls.kinds, kindJSXText)
-		default:
-			return nil, fmt.Errorf("unexpected capture %q", query.CaptureNameForId(i))
-		}
-	}
-	ls.classes = make([]nodeClass, lang.SymbolCount())
-	for symbol := uint32(0); symbol < lang.SymbolCount(); symbol++ {
-		if class, ok := classByName[lang.SymbolName(sitter.Symbol(symbol))]; ok {
-			ls.classes[symbol] = class
-		}
-	}
-	return ls, nil
-}
-
-func (ls *langSupport) classOf(node *sitter.Node) nodeClass {
-	symbol := uint32(node.Symbol())
-	if symbol >= uint32(len(ls.classes)) {
-		return classNone
-	}
-	return ls.classes[symbol]
-}
-
-var (
-	typescriptSupport = sync.OnceValues(func() (*langSupport, error) { return newLangSupport(typescript.GetLanguage()) })
-	tsxSupport        = sync.OnceValues(func() (*langSupport, error) { return newLangSupport(tsx.GetLanguage()) })
-	javascriptSupport = sync.OnceValues(func() (*langSupport, error) { return newLangSupport(javascript.GetLanguage()) })
-)
 
 func Bytes(path string, content []byte, minLength int) ([]Literal, error) {
 	return BytesFiltered(path, content, minLength, nil)
 }
 
-// BytesFiltered is Bytes with an optional worth filter: literals whose
-// normalized form fails the filter are dropped before the context checks run.
-// A nil filter keeps every literal, matching Bytes.
+// BytesFiltered returns the literals whose normalized form passes worth (nil
+// keeps all), in document order. Malformed source is only an error when the
+// file also yields a literal: a broken file with nothing to report is skipped.
 func BytesFiltered(path string, content []byte, minLength int, worth MatchFunc) ([]Literal, error) {
-	language, ls, err := languageForPath(path)
-	if err != nil {
-		return nil, err
+	l := &lexer{src: content, path: path, minLength: minLength, worth: worth}
+	if bytes.HasPrefix(content, []byte("\uFEFF")) {
+		l.pos = 3 // byte order mark
 	}
-	parser := parserPool.Get().(*sitter.Parser)
-	parser.SetLanguage(language)
-	tree, err := parser.ParseCtx(context.Background(), nil, content)
-	parserPool.Put(parser)
-	if err != nil {
-		return nil, err
-	}
-	defer tree.Close()
-	root := tree.RootNode()
-	if root.HasError() {
-		return nil, fmt.Errorf("parse error in %s", path)
-	}
-
-	w := &walker{
-		content:     content,
-		minLength:   minLength,
-		path:        path,
-		lang:        ls,
-		worth:       worth,
-		ignoreLines: ignoreMarkerLines(content),
-	}
-
-	cursor := queryCursorPool.Get().(*sitter.QueryCursor)
-	cursor.Exec(ls.query, root)
-	for {
-		match, ok := cursor.NextMatch()
-		if !ok {
-			break
-		}
-		for _, capture := range match.Captures {
-			w.visit(ls.kinds[capture.Index], capture.Node)
-		}
-	}
-	queryCursorPool.Put(cursor)
-
-	// Query matches arrive in traversal order; sort to guarantee document
-	// order for callers and tests.
-	sort.Slice(w.literals, func(i, j int) bool {
-		if w.literals[i].Line != w.literals[j].Line {
-			return w.literals[i].Line < w.literals[j].Line
-		}
-		return w.literals[i].Column < w.literals[j].Column
-	})
-	return w.literals, nil
-}
-
-type walker struct {
-	content   []byte
-	minLength int
-	path      string
-	lang      *langSupport
-	worth     MatchFunc
-	// ignoreLines marks zero-based rows that contain the inline ignore marker.
-	// It is nil when the marker is absent from the file (the common case).
-	ignoreLines []bool
-	literals    []Literal
-}
-
-// ignoreMarkerLines scans the file once and records which rows contain the
-// inline ignore marker. When the marker is absent (the common case) it returns
-// nil so the per-literal check is a no-op instead of re-splitting the file.
-func ignoreMarkerLines(content []byte) []bool {
-	if !bytes.Contains(content, []byte(ignoreMarker)) {
-		return nil
-	}
-	var lines []bool
-	for line := range bytes.SplitSeq(content, []byte("\n")) {
-		lines = append(lines, bytes.Contains(line, []byte(ignoreMarker)))
-	}
-	return lines
-}
-
-func languageForPath(path string) (*sitter.Language, *langSupport, error) {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".ts", ".mts", ".cts":
-		ls, err := typescriptSupport()
-		return typescript.GetLanguage(), ls, err
-	case ".tsx", ".jsx":
-		ls, err := tsxSupport()
-		return tsx.GetLanguage(), ls, err
 	default:
-		ls, err := javascriptSupport()
-		return javascript.GetLanguage(), ls, err
+		l.jsx = true // .tsx, .jsx and .js all allow JSX
+	}
+	l.code(block, ctx{}, false, 0)
+	if l.err != "" && len(l.literals) > 0 {
+		return nil, fmt.Errorf("parse error in %s:%s", path, l.err)
+	}
+	sort.SliceStable(l.literals, func(i, j int) bool {
+		a, b := l.literals[i], l.literals[j]
+		return a.Line < b.Line || (a.Line == b.Line && a.Column < b.Column)
+	})
+	return l.literals, nil
+}
+
+// kind is the bracket a code region sits in.
+type kind uint8
+
+const (
+	block     kind = iota // program or statement block: a scope boundary
+	object                // object literal or other expression braces
+	pattern               // destructuring pattern: keys are kept
+	classBody             // class body: not a scope boundary
+	typeBody              // interface body or type literal
+	enumBody
+	paren
+	bracket
+	subst   // ${...} in a template literal
+	jsxExpr // {...} in JSX
+)
+
+// ctx carries the filters that apply to every string inside a region.
+type ctx struct {
+	exported bool // inside an import or export statement
+	typed    bool // inside a TypeScript type member or enum assignment
+	typeExpr bool // inside parentheses or brackets of a type: braces are type literals
+	attr     attr
+}
+
+type attr uint8
+
+const (
+	noAttr attr = iota
+	visibleAttr
+	hiddenAttr
+)
+
+// tok is the previous token, as far as the next token cares.
+type tok uint8
+
+const (
+	tStart      tok = iota // region start
+	tComma                 // ,
+	tAssign                // =
+	tArrow                 // =>
+	tStmt                  // ; or block end: a statement starts next
+	tBlockKw               // else, try, finally, do
+	tGt                    // > closing a type argument list, as in Promise<T> {
+	tTypeOp                // : < | & or as: a type follows
+	tDecl                  // const, let or var: a binding pattern may follow
+	tOp                    // operator or keyword that expects an expression
+	tIdent                 // identifier
+	tValue                 // literal, ], or a closed expression
+	tCloseParen            // )
+)
+
+func (t tok) endsExpr() bool { return t >= tIdent }
+
+type lexer struct {
+	src                    []byte
+	pos                    int
+	jsx                    bool
+	path                   string
+	minLength              int
+	worth                  MatchFunc
+	literals               []Literal
+	err                    string
+	depth                  int
+	lineStarts             []int
+	triviaStart, triviaEnd int
+	decoratorEnd           int
+	decoratesExp           bool
+	ignore                 []bool
+}
+
+func (l *lexer) fail(msg string) {
+	if l.err == "" {
+		line, column := l.position(min(l.pos, len(l.src)))
+		l.err = fmt.Sprintf("%d:%d: %s", line, column, msg)
 	}
 }
 
-func (w *walker) visit(kind literalKind, node *sitter.Node) {
-	var value string
-	raw := ""
-	switch kind {
-	case kindString:
-		decoded, ok := decodeQuoted(node.Content(w.content))
-		if !ok {
-			return
-		}
-		value = decoded
-		raw = decoded
-	case kindTemplate:
-		if w.hasSubstitution(node) {
-			return
-		}
-		decoded, ok := decodeTemplate(node.Content(w.content))
-		if !ok {
-			return
-		}
-		value = decoded
-		raw = decoded
-	case kindJSXText:
-		value = strings.TrimSpace(node.Content(w.content))
+// code lexes one bracketed region until closer (0 for the whole file).
+func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) {
+	if l.depth++; l.depth > 2000 {
+		l.fail("nesting too deep")
+		l.pos = len(l.src)
 	}
-	// Collapse whitespace once and reuse it for the length check, the stored
-	// literal, and the normalized form instead of recomputing it three times.
+	defer func() { l.depth-- }()
+
+	src := l.src
+	cur := c          // c plus statement-level filters (export) in a block
+	last := tStart    // previous token
+	typeMode := false // inside a type annotation, `as` or generic type arguments
+	angles := 0       // open generic < in typeMode
+	dot := false      // previous token was a member access dot
+	require := false  // previous token was the identifier require
+	ternary := 0      // unmatched ? in this region
+	caseLabel := false
+	typeAlias := false
+	pending := block // brace kind forced by class/interface/enum; block = none
+	endStmt := func() {
+		cur, typeAlias, pending, last, typeMode, angles = c, false, block, tStmt, false, 0
+	}
+
+	for l.pos < len(src) {
+		ch := src[l.pos]
+		if ch == '\n' && (typeMode || (k == block && (cur != c || typeAlias))) && (last.endsExpr() || last == tGt) && !continuesLine(src, l.skipTrivia()) {
+			// Automatic semicolon insertion ends the statement and any type.
+			if k == block && (cur != c || typeAlias) && pending == block && (last != tGt || typeAlias) {
+				endStmt()
+			}
+			if angles == 0 {
+				typeMode = false
+			}
+		}
+		if ch <= ' ' {
+			l.pos++
+			continue
+		}
+		if ch == '/' && l.peek(1) == '/' {
+			if end := bytes.IndexByte(src[l.pos:], '\n'); end >= 0 {
+				l.pos += end // the newline itself may end a statement
+			} else {
+				l.pos = len(src)
+			}
+			continue
+		}
+		if ch == '/' && l.peek(1) == '*' {
+			end := bytes.Index(src[l.pos+2:], []byte("*/"))
+			if end < 0 {
+				l.fail("unterminated comment")
+				l.pos = len(src)
+				return
+			}
+			l.pos += end + 4
+			continue
+		}
+		wasDot, wasRequire := dot, require
+		dot, require = false, false
+		switch {
+		case ch == '\'' || ch == '"':
+			start := l.pos
+			if !l.skipQuoted(ch) {
+				last = tValue
+				break
+			}
+			next := byteAt(src, l.skipTrivia())
+			skip := cur.exported || cur.typed || cur.attr == hiddenAttr ||
+				(k == object && (last == tStart || last == tComma) && next == ':') ||
+				(requireArgs && (last == tStart || last == tComma) && (next == ',' || next == ')')) ||
+				(k == enumBody && (last == tAssign || (next == '=' && !isAssignOrArrow(src, l.skipTrivia()))))
+			if !skip {
+				l.emit(start, unquoteJS(string(src[start+1:l.pos-1]), ch), false)
+			}
+			last = tValue
+		case ch == '`':
+			l.template(cur)
+			last = tValue
+		case ch == '/' && !last.endsExpr():
+			l.regex()
+			last = tValue
+		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
+			last = tValue
+		case ch == '<' && (typeMode || (last == tIdent && src[l.pos-1] > ' ')):
+			l.pos++ // generic type arguments, as in Array<{ ... }>
+			last, typeMode = tTypeOp, true
+			angles++
+		case ch == '{':
+			l.pos++
+			child, childCtx := object, cur
+			// A class/interface/enum body follows its name or heritage
+			// clause, never a comma or operator inside a type argument.
+			declBody := pending != block && (last == tIdent || last == tGt || last == tCloseParen || last == tBlockKw)
+			switch {
+			case declBody:
+				child = pending
+			case last == tArrow:
+				child = block
+			case last == tTypeOp || k == typeBody || (k == block && typeAlias) || c.typeExpr:
+				child = typeBody
+			case last == tDecl:
+				child = pattern
+			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
+				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign):
+				child = block
+			}
+			switch child {
+			case block:
+				childCtx = ctx{}
+			case object, pattern:
+				childCtx.typed = k == enumBody
+			case typeBody:
+				childCtx.typed = true
+			}
+			l.code(child, childCtx, false, '}')
+			last = tValue
+			if child == block || declBody {
+				typeMode = false
+				if k == block {
+					endStmt()
+				} else {
+					last, pending = tStmt, block
+				}
+			}
+		case ch == '(' || ch == '[':
+			l.pos++
+			childCtx := cur
+			childCtx.typed = cur.typed || k == enumBody
+			if typeMode && ch == '(' && last != tTypeOp {
+				typeMode, angles = false, 0 // a call such as foo<T>(...)
+			}
+			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
+			if ch == '(' {
+				l.code(paren, childCtx, wasRequire, ')')
+				last = tCloseParen
+			} else {
+				l.code(bracket, childCtx, false, ']')
+				last = tValue
+			}
+		case ch == ')' || ch == ']' || ch == '}':
+			if ch == closer {
+				l.pos++
+				return
+			}
+			l.fail(fmt.Sprintf("unexpected %q", ch))
+			if closer != 0 {
+				return // let an enclosing region claim it
+			}
+			l.pos++
+		case isIdentStart(ch):
+			start := l.pos
+			for l.pos < len(src) && isIdentPart(src[l.pos]) {
+				l.pos++
+			}
+			prev := last
+			last = tIdent
+			if typeMode && !wasDot {
+				switch string(src[start:l.pos]) {
+				case "is", "keyof", "typeof", "extends", "infer", "readonly", "unique":
+					last = tTypeOp // a type follows, as in (x): x is { ... }
+				}
+			}
+			if wasDot || typeMode {
+				break // property names and type names are never keywords
+			}
+			next := byteAt(src, l.skipTrivia())
+			if k == object && next == ':' {
+				break // object key
+			}
+			switch word := src[start:l.pos]; string(word) {
+			case "require":
+				require = true
+			case "return", "typeof", "instanceof", "in", "of", "new", "delete", "throw",
+				"yield", "await", "extends", "keyof", "with":
+				last = tOp
+			case "const", "let", "var":
+				last = tDecl
+			case "as", "satisfies":
+				last, typeMode = tTypeOp, true
+			case "else", "try", "finally", "do":
+				last = tBlockKw
+			case "case":
+				last, caseLabel = tOp, k == block
+			case "default":
+				last, caseLabel = tOp, k == block && next == ':'
+			case "import", "export":
+				if next != '(' && next != '.' {
+					last = tOp
+					if k == block {
+						cur.exported = true
+					}
+				}
+			case "type":
+				if k == block && !prev.endsExpr() && isIdentStart(next) {
+					last, typeAlias = tOp, true
+				} else if cur.exported && (next == '{' || next == '*') {
+					last = tOp // import type { ... } / export type * from
+				}
+			case "class":
+				if next == '{' || isIdentStart(next) {
+					last, pending = tBlockKw, classBody
+				}
+			case "interface", "enum":
+				if isIdentStart(next) {
+					last, pending = tBlockKw, typeBody
+					if word[0] == 'e' {
+						pending = enumBody
+					}
+				}
+			}
+		case isDigit(ch) || (ch == '.' && isDigit(l.peek(1))):
+			for l.pos < len(src) && (isIdentPart(src[l.pos]) || src[l.pos] == '.') {
+				l.pos++
+			}
+			last = tValue
+		case ch == '#':
+			l.pos++
+			for l.pos < len(src) && isIdentPart(src[l.pos]) {
+				l.pos++
+			}
+			last = tIdent
+		case ch == '@' && k == block && l.decoratesExport():
+			l.pos++
+			cur.exported = true // decorators belong to the export statement
+			last = tOp
+		default:
+			// Operators: consume the longest run that matters for state.
+			l.pos++
+			next := byteAt(src, l.pos)
+			stayType := false
+			switch ch {
+			case ',':
+				last = tComma
+				if angles > 0 {
+					last, stayType = tTypeOp, true // next type argument
+				}
+			case ';':
+				last = tStmt
+				if k == block {
+					endStmt()
+				}
+			case '.':
+				if next == '.' && l.peek(1) == '.' {
+					l.pos += 2
+					last = tOp
+				} else {
+					dot, last, stayType = true, tOp, true
+				}
+			case '=':
+				switch next {
+				case '>':
+					l.pos++
+					last = tArrow
+				case '=':
+					for l.pos < len(src) && src[l.pos] == '=' {
+						l.pos++
+					}
+					last = tOp
+				default:
+					last = tAssign
+				}
+			case '?':
+				switch next {
+				case '.':
+					l.pos++
+					dot, last = true, tOp
+				case '?':
+					l.pos++
+					last = tOp
+				case ':', ')', ',', '=':
+					last = tOp // an optional TypeScript member
+				default:
+					ternary++
+					last = tOp
+				}
+			case ':':
+				switch {
+				case ternary > 0:
+					ternary--
+					last = tOp
+				case caseLabel:
+					caseLabel = false
+					last = tStmt
+				case last == tCloseParen || k == paren || k == classBody || k == block || k == typeBody:
+					last, stayType = tTypeOp, true // type annotation
+				default:
+					last = tOp
+				}
+			case '+', '-':
+				if next == ch {
+					l.pos++ // ++ and -- leave the expression state alone
+				} else {
+					last = tOp
+				}
+			case '>':
+				last, stayType = tGt, true
+				angles = max(angles-1, 0)
+			case '|', '&':
+				last, stayType = tTypeOp, typeMode
+				if next == ch || next == '=' {
+					l.pos++
+					last = tOp
+				}
+			case '!':
+				if next == '=' {
+					for l.pos < len(src) && src[l.pos] == '=' {
+						l.pos++
+					}
+					last = tOp
+				} else if !last.endsExpr() {
+					last = tOp
+				} // else: TypeScript non-null assertion
+			default:
+				last = tOp
+			}
+			typeMode = typeMode && stayType || last == tTypeOp && stayType
+			if !typeMode {
+				angles = 0
+			}
+		}
+	}
+	if closer != 0 {
+		l.fail("unexpected end of file")
+	}
+}
+
+// decoratesExport reports whether the decorators starting at the '@' at
+// l.pos are followed by export, which makes them part of the export
+// statement. The answer covers the whole decorator run, so it is computed once.
+func (l *lexer) decoratesExport() bool {
+	if l.pos >= l.decoratorEnd {
+		l.decoratorEnd, l.decoratesExp = decoratorRun(l.src, l.pos)
+	}
+	return l.decoratesExp
+}
+
+func decoratorRun(src []byte, i int) (int, bool) {
+	for byteAt(src, i) == '@' {
+		i = skipTrivia(src, i+1)
+		for i < len(src) && (isIdentPart(src[i]) || src[i] == '.') {
+			i++
+		}
+		if i = skipTrivia(src, i); byteAt(src, i) == '(' {
+			for depth := 0; i < len(src); i++ {
+				if src[i] == '(' {
+					depth++
+				} else if src[i] == ')' {
+					if depth--; depth == 0 {
+						break
+					}
+				}
+			}
+			i++
+		}
+		i = skipTrivia(src, i)
+	}
+	i = min(i, len(src))
+	return i, bytes.HasPrefix(src[i:], []byte("export")) && !isIdentPart(byteAt(src, i+6))
+}
+
+func (l *lexer) peek(offset int) byte { return byteAt(l.src, l.pos+offset) }
+
+func byteAt(src []byte, i int) byte {
+	if i < len(src) {
+		return src[i]
+	}
+	return 0
+}
+
+func isAssignOrArrow(src []byte, i int) bool {
+	next := byteAt(src, i+1)
+	return next == '=' || next == '>'
+}
+
+// continuesLine reports whether the token at i continues the previous line's
+// expression, so no semicolon is inserted before it.
+func continuesLine(src []byte, i int) bool {
+	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0
+}
+
+// skipTrivia returns the index of the next significant byte from l.pos. It
+// remembers the last run it skipped, so peeking from every line of a long
+// comment block stays linear.
+func (l *lexer) skipTrivia() int {
+	if l.pos < l.triviaStart || l.pos > l.triviaEnd {
+		l.triviaStart, l.triviaEnd = l.pos, skipTrivia(l.src, l.pos)
+	}
+	return l.triviaEnd
+}
+
+// skipTrivia returns the index of the next byte that is not whitespace or a
+// comment.
+func skipTrivia(src []byte, i int) int {
+	for i < len(src) {
+		switch {
+		case src[i] <= ' ':
+			i++
+		case src[i] == '/' && byteAt(src, i+1) == '/':
+			for i < len(src) && src[i] != '\n' {
+				i++
+			}
+		case src[i] == '/' && byteAt(src, i+1) == '*':
+			end := bytes.Index(src[i+2:], []byte("*/"))
+			if end < 0 {
+				return len(src)
+			}
+			i += end + 4
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// skipQuoted moves past a string literal that starts at l.pos.
+func (l *lexer) skipQuoted(quote byte) bool {
+	for i := l.pos + 1; i < len(l.src); i++ {
+		switch l.src[i] {
+		case '\\':
+			if i++; byteAt(l.src, i) == '\r' && byteAt(l.src, i+1) == '\n' {
+				i++ // \ CRLF line continuation
+			}
+		case '\n':
+			l.fail("unterminated string")
+			l.pos = i
+			return false
+		case quote:
+			l.pos = i + 1
+			return true
+		}
+	}
+	l.fail("unterminated string")
+	l.pos = len(l.src)
+	return false
+}
+
+func (l *lexer) template(c ctx) {
+	start := l.pos
+	hasSubst := false
+	for l.pos++; l.pos < len(l.src); l.pos++ {
+		switch l.src[l.pos] {
+		case '\\':
+			l.pos++
+		case '`':
+			l.pos++
+			if !hasSubst {
+				l.emit(start, unquoteJS(string(l.src[start+1:l.pos-1]), '`'), false)
+			}
+			return
+		case '$':
+			if l.peek(1) == '{' {
+				hasSubst = true
+				l.pos += 2
+				l.code(subst, c, false, '}')
+				l.pos-- // the loop increment steps past the closing brace
+			}
+		}
+	}
+	l.fail("unterminated template")
+}
+
+func (l *lexer) regex() {
+	inClass := false
+	for l.pos++; l.pos < len(l.src); l.pos++ {
+		switch l.src[l.pos] {
+		case '\\':
+			l.pos++
+		case '\n':
+			l.fail("unterminated regex")
+			return
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if !inClass {
+				for l.pos++; l.pos < len(l.src) && isIdentPart(l.src[l.pos]); l.pos++ {
+				}
+				return
+			}
+		}
+	}
+	l.fail("unterminated regex")
+}
+
+// jsxElement lexes a JSX element starting at the '<' at l.pos. It returns
+// false without consuming anything when the '<' does not open an element.
+func (l *lexer) jsxElement(c ctx) bool {
+	src := l.src
+	i := skipTrivia(src, l.pos+1)
+	if byteAt(src, i) == '>' { // fragment
+		l.pos = i + 1
+		l.jsxChildren(c, nil)
+		return true
+	}
+	nameStart := i
+	for i < len(src) && isJSXNamePart(src[i]) {
+		i++
+	}
+	if i == nameStart || !isIdentStart(src[nameStart]) {
+		return false
+	}
+	name := src[nameStart:i]
+	if i = skipTrivia(src, i); byteAt(src, i) == '<' { // type arguments: <List<string> ...>
+		for depth, end := 0, min(i+512, len(src)); i < end; i++ {
+			if src[i] == '<' {
+				depth++
+			} else if src[i] == '>' {
+				if depth--; depth == 0 {
+					i++
+					break
+				}
+			}
+		}
+	}
+	if next := skipTrivia(src, i); !strings.ContainsRune(">/{", rune(byteAt(src, next))) && !isIdentStart(byteAt(src, next)) ||
+		bytes.HasPrefix(src[next:], []byte("extends ")) {
+		return false // a generic arrow function such as <T,>(...) or <T extends U>(...)
+	}
+	l.pos = i
+	c.attr = noAttr // attributes belong to the nearest element only
+	for {
+		l.pos = skipTrivia(src, l.pos)
+		if l.pos >= len(src) {
+			l.fail("unterminated JSX tag")
+			return true
+		}
+		switch ch := src[l.pos]; {
+		case ch == '/':
+			l.pos = skipTrivia(src, l.pos+1)
+			if byteAt(src, l.pos) != '>' {
+				l.fail("malformed JSX tag")
+				return true
+			}
+			l.pos++
+			return true
+		case ch == '>':
+			l.pos++
+			l.jsxChildren(c, name)
+			return true
+		case ch == '{': // spread attribute
+			l.pos++
+			l.code(jsxExpr, c, false, '}')
+		case isJSXNamePart(ch):
+			start := l.pos
+			for l.pos < len(src) && isJSXNamePart(src[l.pos]) {
+				l.pos++
+			}
+			ac := c
+			ac.attr = hiddenAttr
+			switch string(src[start:l.pos]) {
+			case "aria-label", "title", "placeholder", "alt", "label":
+				ac.attr = visibleAttr
+			}
+			if l.pos = skipTrivia(src, l.pos); byteAt(src, l.pos) != '=' {
+				continue // boolean attribute
+			}
+			l.pos = skipTrivia(src, l.pos+1)
+			switch q := byteAt(src, l.pos); q {
+			case '"', '\'': // JSX strings have no escapes: the next quote ends them
+				end := bytes.IndexByte(src[l.pos+1:], q)
+				if end < 0 {
+					l.fail("unterminated JSX attribute")
+					l.pos = len(src)
+					return true
+				}
+				start := l.pos
+				l.pos += end + 2
+				if !ac.exported && !ac.typed && ac.attr == visibleAttr {
+					l.emit(start, unquoteJS(string(src[start+1:l.pos-1]), q), false)
+				}
+			case '{':
+				l.pos++
+				l.code(jsxExpr, ac, false, '}')
+			case '<':
+				if !l.jsxElement(c) {
+					l.fail("malformed JSX attribute")
+					l.pos++
+				}
+			default:
+				l.fail("malformed JSX attribute")
+			}
+		default:
+			l.fail("malformed JSX tag")
+			l.pos++
+		}
+	}
+}
+
+// jsxChildren lexes element children up to and including the closing tag.
+func (l *lexer) jsxChildren(c ctx, name []byte) {
+	src := l.src
+	c.attr = noAttr
+	for l.pos < len(src) {
+		start := l.pos
+		for l.pos < len(src) && !isJSXTextEnd(src[l.pos]) {
+			l.pos++
+		}
+		l.jsxText(start, l.pos)
+		if l.pos >= len(src) {
+			break
+		}
+		switch src[l.pos] {
+		case '{':
+			l.pos++
+			l.code(jsxExpr, c, false, '}')
+		case '<':
+			if i := skipTrivia(src, l.pos+1); byteAt(src, i) == '/' {
+				i = skipTrivia(src, i+1)
+				end := i
+				for end < len(src) && isJSXNamePart(src[end]) {
+					end++
+				}
+				closing := src[i:end]
+				end = skipTrivia(src, end)
+				if byteAt(src, end) != '>' || !bytes.Equal(closing, name) {
+					l.fail("mismatched JSX closing tag")
+				}
+				l.pos = min(end+1, len(src))
+				return
+			}
+			if !l.jsxElement(c) {
+				l.fail("unexpected < in JSX")
+				l.pos++
+			}
+		default: // a bare > or } is not valid JSX text
+			l.fail(fmt.Sprintf("unexpected %q in JSX", src[l.pos]))
+			l.pos++
+		}
+	}
+	l.fail("unterminated JSX element")
+}
+
+// jsxText emits a run of JSX text, split at HTML character references like
+// the JSX grammar does.
+func (l *lexer) jsxText(start, end int) {
+	piece := start
+	for i := start; i < end; i++ {
+		if l.src[i] != '&' {
+			continue
+		}
+		if refEnd := characterReferenceEnd(l.src[:end], i); refEnd > 0 {
+			l.emit(piece, strings.TrimSpace(string(l.src[piece:i])), true)
+			piece = refEnd
+			i = refEnd - 1
+		}
+	}
+	l.emit(piece, strings.TrimSpace(string(l.src[piece:end])), true)
+}
+
+// characterReferenceEnd returns the index after a &name; &#123; or &#x1F;
+// reference starting at i, or 0.
+func characterReferenceEnd(src []byte, i int) int {
+	j := i + 1
+	digits := isDigit
+	if byteAt(src, j) == '#' {
+		j++
+		if c := byteAt(src, j); c == 'x' || c == 'X' {
+			j++
+			digits = isHexDigit
+		}
+	} else if !isASCIILetter(byteAt(src, j)) {
+		return 0
+	} else {
+		digits = func(c byte) bool { return isASCIILetter(c) || isDigit(c) }
+	}
+	start := j
+	for j < len(src) && digits(src[j]) {
+		j++
+	}
+	if j == start || byteAt(src, j) != ';' {
+		return 0
+	}
+	return j + 1
+}
+
+func (l *lexer) emit(offset int, value string, jsxText bool) {
 	collapsed := normalize.CollapseWhitespace(value)
-	if len(collapsed)+strings.Count(collapsed, " ") < w.minLength {
+	if len(collapsed)+strings.Count(collapsed, " ") < l.minLength {
 		return
 	}
 	normalized := strings.ToLower(collapsed)
-	if normalized == "" {
+	if normalized == "" || (l.worth != nil && !l.worth(normalized)) {
 		return
 	}
-	if kind == kindJSXText {
+	line, column := l.position(offset)
+	if l.ignored(line) || l.ignored(line-1) {
+		return
+	}
+	raw := value
+	if jsxText {
 		raw = collapsed
 	}
-	// The worth filter runs before the context checks: matching against the
-	// index is a hash lookup, while the context checks walk the ancestor
-	// chain through cgo, so uninteresting literals never pay for that walk.
-	if w.worth != nil && !w.worth(normalized) {
-		return
-	}
-	if kind == kindString && !w.shouldScanString(node) {
-		return
-	}
-	point := node.StartPoint()
-	if w.hasInlineIgnore(int(point.Row)) {
-		return
-	}
-	w.literals = append(w.literals, Literal{
-		File:              w.path,
-		Line:              int(point.Row) + 1,
-		Column:            int(point.Column) + 1,
+	l.literals = append(l.literals, Literal{
+		File:              l.path,
+		Line:              line,
+		Column:            column,
 		Literal:           collapsed,
 		NormalizedLiteral: normalized,
 		Raw:               raw,
 	})
 }
 
-func (w *walker) hasInlineIgnore(zeroBasedRow int) bool {
-	if w.ignoreLines == nil {
-		return false
-	}
-	for _, row := range []int{zeroBasedRow, zeroBasedRow - 1} {
-		if row >= 0 && row < len(w.ignoreLines) && w.ignoreLines[row] {
-			return true
-		}
-	}
-	return false
-}
-
-// shouldScanString applies all context filters (object keys, type literal
-// keys, import/export sources, require() arguments, JSX attributes) in a
-// single walk up the ancestor chain. Every Parent()/Symbol() call crosses
-// cgo, so the filters share one traversal instead of re-walking per filter.
-//
-// Rejection filters take precedence over the JSX attribute visibility check,
-// matching the historical evaluation order: each filter scans upward until
-// its own stop node, independent of the others.
-func (w *walker) shouldScanString(node *sitter.Node) bool {
-	parent := node.Parent()
-	if parent == nil {
-		return true
-	}
-	switch w.lang.classOf(parent) {
-	case classPair:
-		key := parent.ChildByFieldName("key")
-		if key != nil && key.Equal(node) {
-			return false
-		}
-	case classArguments:
-		call := parent.Parent()
-		if call != nil && w.lang.classOf(call) == classCallExpression {
-			fn := call.ChildByFieldName("function")
-			if fn != nil && fn.Content(w.content) == "require" {
-				return false
+// position converts a byte offset to a 1-based line and byte column.
+func (l *lexer) position(offset int) (int, int) {
+	if l.lineStarts == nil {
+		l.lineStarts = []int{0}
+		for i, b := range l.src {
+			if b == '\n' {
+				l.lineStarts = append(l.lineStarts, i+1)
 			}
 		}
 	}
+	line := sort.SearchInts(l.lineStarts, offset+1)
+	return line, offset - l.lineStarts[line-1] + 1
+}
 
-	// Active flags track which filters are still scanning; each filter stops
-	// at its own boundary node types.
-	typeKeyActive, importActive, jsxActive := true, true, true
-	var jsxAttribute *sitter.Node
-	for p := parent; p != nil; p = p.Parent() {
-		switch w.lang.classOf(p) {
-		case classTypeKey:
-			if typeKeyActive {
-				return false
+// ignored reports whether 1-based line holds the inline ignore marker.
+func (l *lexer) ignored(line int) bool {
+	if l.ignore == nil {
+		l.ignore = []bool{}
+		if bytes.Contains(l.src, []byte(ignoreMarker)) {
+			for text := range bytes.SplitSeq(l.src, []byte("\n")) {
+				l.ignore = append(l.ignore, bytes.Contains(text, []byte(ignoreMarker)))
 			}
-		case classImportExport:
-			if importActive {
-				return false
-			}
-		case classJSXAttribute:
-			if jsxActive {
-				jsxAttribute = p
-				jsxActive = false
-			}
-		case classJSXElement:
-			jsxActive = false
-		case classObject:
-			typeKeyActive = false
-		case classScopeStop:
-			typeKeyActive, importActive, jsxActive = false, false, false
-		}
-		if !typeKeyActive && !importActive && !jsxActive {
-			break
 		}
 	}
-	if jsxAttribute != nil {
-		return w.isVisibleJSXAttribute(jsxAttribute)
-	}
-	return true
+	return line >= 1 && line <= len(l.ignore) && l.ignore[line-1]
 }
 
-func (w *walker) isVisibleJSXAttribute(attribute *sitter.Node) bool {
-	name := ""
-	for i := 0; i < int(attribute.ChildCount()); i++ {
-		child := attribute.Child(i)
-		if child == nil {
-			continue
-		}
-		if w.lang.classOf(child) == classAttributeName {
-			name = child.Content(w.content)
-			break
-		}
-	}
-	switch name {
-	case "aria-label", "title", "placeholder", "alt", "label":
-		return true
-	default:
-		return false
-	}
-}
+func isDigit(c byte) bool       { return '0' <= c && c <= '9' }
+func isHexDigit(c byte) bool    { return isDigit(c) || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F') }
+func isASCIILetter(c byte) bool { return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') }
+func isIdentStart(c byte) bool  { return identByte[c] == 1 }
+func isIdentPart(c byte) bool   { return identByte[c] != 0 }
 
-func (w *walker) hasSubstitution(node *sitter.Node) bool {
-	for i := 0; i < int(node.ChildCount()); i++ {
-		child := node.Child(i)
-		if child != nil && w.lang.classOf(child) == classTemplateSubstitution {
-			return true
+// identByte is 1 for bytes that start an identifier, 2 for digits.
+var identByte = func() (t [256]byte) {
+	for c := range 256 {
+		switch {
+		case isASCIILetter(byte(c)) || c == '_' || c == '$' || c >= 0x80:
+			t[c] = 1
+		case isDigit(byte(c)):
+			t[c] = 2
 		}
 	}
-	return false
-}
+	return t
+}()
 
-func decodeQuoted(raw string) (string, bool) {
-	if len(raw) < 2 {
-		return "", false
-	}
-	quote := raw[0]
-	if quote != '\'' && quote != '"' {
-		return "", false
-	}
-	return unquoteJS(raw[1:len(raw)-1], quote), true
-}
-
-func decodeTemplate(raw string) (string, bool) {
-	if len(raw) < 2 || raw[0] != '`' || raw[len(raw)-1] != '`' {
-		return "", false
-	}
-	return unquoteJS(raw[1:len(raw)-1], '`'), true
-}
+func isJSXNamePart(c byte) bool { return isIdentPart(c) || c == '-' || c == '.' || c == ':' }
+func isJSXTextEnd(c byte) bool  { return c == '<' || c == '>' || c == '{' || c == '}' }
 
 // unquoteJS decodes the escape sequences of a JavaScript string or template
 // body. It follows JavaScript rather than Go escape rules: any quote may be
@@ -527,7 +974,7 @@ func unquoteJS(value string, quote byte) string {
 			continue
 		default:
 			r, size := utf8.DecodeRuneInString(value[i+1:])
-			if r != '\u2028' && r != '\u2029' {
+			if r != ' ' && r != ' ' {
 				// Identity escape, including \' \" \` and \\.
 				out.WriteString(value[i+1 : i+1+size])
 			}
@@ -551,12 +998,8 @@ func decodeUnicodeEscape(value string, start int) (rune, int, bool) {
 		// non-hex byte, so malformed input is never searched past the digits.
 		var r rune
 		end := start + 3
-		for ; end < len(value); end++ {
-			d, ok := hexDigit(value[end])
-			if !ok {
-				break
-			}
-			r = r<<4 | d
+		for ; end < len(value) && isHexDigit(value[end]); end++ {
+			r = r<<4 | hexValue(value[end])
 			if r > unicode.MaxRune {
 				return 0, 0, false
 			}
@@ -579,23 +1022,21 @@ func parseHex(value string, start int, digits int) (rune, bool) {
 	}
 	var r rune
 	for i := start; i < start+digits; i++ {
-		d, ok := hexDigit(value[i])
-		if !ok {
+		if !isHexDigit(value[i]) {
 			return 0, false
 		}
-		r = r<<4 | d
+		r = r<<4 | hexValue(value[i])
 	}
 	return r, true
 }
 
-func hexDigit(c byte) (rune, bool) {
+func hexValue(c byte) rune {
 	switch {
-	case '0' <= c && c <= '9':
-		return rune(c - '0'), true
-	case 'a' <= c && c <= 'f':
-		return rune(c-'a') + 10, true
-	case 'A' <= c && c <= 'F':
-		return rune(c-'A') + 10, true
+	case c <= '9':
+		return rune(c - '0')
+	case c >= 'a':
+		return rune(c-'a') + 10
+	default:
+		return rune(c-'A') + 10
 	}
-	return 0, false
 }
