@@ -645,10 +645,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			}
 			last = tValue
 		case ch == '#':
-			l.pos++
-			for l.pos < len(src) && isIdentPart(src[l.pos]) {
-				l.pos++
-			}
+			l.pos = identEnd(src, l.pos+1)
 			declName = k == classBody && (wasFnKw || last == tStart || last == tStmt || last == tIdent || (afterNewline && (last.endsExpr() || last == tGt)))
 			last = tIdent
 		case ch == '@' && k == block && l.decoratesExport():
@@ -881,12 +878,18 @@ func decoratorRun(src []byte, i int) (int, bool) {
 // strings, template literals, comments, and (for '<'..'>') '=>' arrows.
 // It returns the index immediately after the matching close byte, or len(src).
 func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
+	return skipBal(src, i, open, close, nesting, false)
+}
+
+// skipBal is skipBalanced that, when jsx is set, also skips JSX elements in
+// operand position, so delimiters in their text do not count.
+func skipBal(src []byte, i int, open, close byte, nesting int, jsx bool) int {
 	if nesting > 2000 {
 		return len(src)
 	}
 	// after is 1 just past an if/while/for/with header (a '/' starts a regex)
 	// and 2 just past an object literal (a '/' divides).
-	after := 0
+	after, jsxFail := 0, 0
 	for depth := 0; i < len(src); {
 		ch, was := src[i], after
 		after = 0
@@ -895,11 +898,19 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 			after = was
 			i++
 		case ch == '(' && depth > 0 && open != '<' && isControlWord(wordBefore(src, i)):
-			i = skipBalanced(src, i, '(', ')', nesting+1)
+			i = skipBal(src, i, '(', ')', nesting+1, jsx)
 			after = 1
 		case ch == '{' && depth > 0 && open != '<' && objectLiteralAt(src, i):
-			i = skipBalanced(src, i, '{', '}', nesting+1)
+			i = skipBal(src, i, '{', '}', nesting+1, jsx)
 			after = 2
+		case jsx && ch == '<' && depth > 0 && open != '<' && i >= jsxFail &&
+			(isIdentStart(byteAt(src, i+1)) || byteAt(src, i+1) == '>') && regexCanStart(src, i):
+			end, ok := skipJSXBytes(src, i, nesting+1)
+			if ok {
+				i, after = end, 2
+			} else {
+				jsxFail, i = end, i+1 // later '<' before end would fail the same way
+			}
 		case ch == open:
 			depth++
 			i++
@@ -1133,6 +1144,73 @@ func isControlWord(word []byte) bool {
 		return true
 	}
 	return false
+}
+
+// skipJSXBytes skips the JSX element or fragment starting at src[i] == '<'.
+// It returns the index after it and true, or how far it got and false.
+func skipJSXBytes(src []byte, i, nesting int) (int, bool) {
+	if nesting > 2000 {
+		return len(src), false
+	}
+	j := i + 1
+	name := []byte(nil)
+	if byteAt(src, j) != '>' { // a fragment <>...</> has no name or attributes
+		e := jsxNameEnd(src, j)
+		name, j = src[j:e], e
+		for {
+			j = skipTrivia(src, j)
+			if j >= len(src) {
+				return j, false
+			}
+			switch c := src[j]; {
+			case c == '/' && byteAt(src, j+1) == '>':
+				return j + 2, true
+			case c == '>':
+			case c == '{':
+				j = skipBalanced(src, j, '{', '}', nesting)
+				continue
+			case c == '<':
+				j = skipBalanced(src, j, '<', '>', nesting) // type arguments
+				continue
+			case c == '"' || c == '\'':
+				j, _ = skipQuotedBytes(src, j)
+				continue
+			case c == '=':
+				j++
+				continue
+			case isIdentStart(c):
+				j = jsxNameEnd(src, j)
+				continue
+			default:
+				return j, false
+			}
+			break
+		}
+	}
+	for j++; j < len(src); {
+		switch src[j] {
+		case '{':
+			j = skipBalanced(src, j, '{', '}', nesting)
+		case '<':
+			if k := skipTrivia(src, j+1); byteAt(src, k) == '/' {
+				k = skipTrivia(src, k+1)
+				e := jsxNameEnd(src, k)
+				e = skipTrivia(src, e)
+				if byteAt(src, e) != '>' || !bytes.Equal(src[k:jsxNameEnd(src, k)], name) {
+					return e, false
+				}
+				return e + 1, true
+			}
+			e, ok := skipJSXBytes(src, j, nesting+1)
+			if !ok {
+				return e, false
+			}
+			j = e
+		default:
+			j++
+		}
+	}
+	return len(src), false
 }
 
 // skipRegexBytes skips a regex literal starting at src[i] == '/'. An
@@ -1668,7 +1746,7 @@ func signatureEnd(src []byte, i int) (int, bool) {
 func (l *lexer) parenClose(i int) int {
 	if l.parenAt != i+1 {
 		s := l.src[:min(i+1024+l.typeArgBudget, len(l.src))]
-		end := skipBalanced(s, i, '(', ')', 0)
+		end := skipBal(s, i, '(', ')', 0, l.jsx)
 		l.typeArgBudget -= max(0, end-i-1024)
 		if s[end-1] != ')' {
 			end = -1

@@ -421,6 +421,7 @@ func TestStatementBoundaries(t *testing.T) {
 		{"sloppy let identifier division", "a.js", `var let = 4; const n = let / 2; const label = "Sign in now";`, "Sign in now"},
 		{"sloppy let identifier in", "a.js", `var let = "a"; const n = let in o; const label = "Sign in now";`, "Sign in now"},
 		{"let array declaration", "a.js", `let [a] = xs; const label = "Sign in now";`, "Sign in now"},
+		{"private name stops at nbsp", "a.ts", "class C { #x = 1; m() { return this.#x\u00a0satisfies { toFixed: \"Sign in later\" | Function }; } } const label = \"Sign in now\";", "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
@@ -1009,6 +1010,8 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"rest array parameter pattern", "a.js", `function f(...[{"Sign in now": label}]) {}`, "Sign in now"},
 		{"rest array arrow parameter pattern", "a.js", `const f = (a, ...[{"Sign in now": label}]) => a;`, "Sign in now"},
 		{"nested rest array pattern", "a.js", `const [a, ...[{"Sign in now": label}]] = xs;`, "Sign in now"},
+		{"arrow parameter default with jsx paren", "a.tsx", `const f = ({"Sign in now": x}: {y: string}, element = <div>)</div>) => x;`, "Sign in now"},
+		{"arrow parameter default with jsx fragment", "a.jsx", `const f = ({"Sign in now": x}, element = <>)</>) => x;`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"spread array argument", "a.js", `f(...[{"Sign in later": 1}]); const label = "Sign in now";`, "Sign in now"},
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
