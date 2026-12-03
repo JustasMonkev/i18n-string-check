@@ -219,7 +219,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	caseLabel := false
 	typeAlias := false
 	inInit := false
-	fnExpr := false // a function expression's body is coming: it ends a value
+	fnExpr := false // a function or class expression's body is coming: it ends a value
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -369,7 +369,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			}
 			arrowBody := child == block && last == tArrow
 			exprBody := arrowBody || (k == block && (inInit || fnExpr))
-			if child == block {
+			if child == block || declBody {
 				fnExpr = false
 			}
 			l.code(child, childCtx, false, '}')
@@ -529,6 +529,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "class":
 				if next == '{' || isIdentStart(next) {
 					last, pending = tBlockKw, classBody
+					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !afterExportWord(src, start)
 				}
 			case "interface", "enum":
 				if isIdentStart(next) {
