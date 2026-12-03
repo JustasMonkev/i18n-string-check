@@ -234,6 +234,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	innerClass := 0                              // class expressions open inside other classes' heritage clauses
 	bracketEnd, catchKw := false, false          // previous token: a closing ] / the catch keyword
 	bindingName := false                         // previous token: a declarator name with no initializer yet
+	restOp := false                              // previous token: ... at the start of a list element
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -315,7 +316,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
 		wasExportWord, wasReturnWord, wasHeritageEnd, wasBracketEnd, wasCatch := exportWord, returnWord, heritageEnd, bracketEnd, catchKw
-		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName = false, false, false, false, false, false
+		wasRest := restOp
+		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName, restOp = false, false, false, false, false, false, false
 		// After a complete annotation or assertion type, '<' is a comparison
 		// unless a valid type-argument list follows: x as number < y.
 		assertEnd := typeMode && angles == 0 && !typeAlias && !c.typeExpr && k != typeBody && last.endsExpr()
@@ -391,9 +393,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				child = typeBody
 			case last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList: // nested and later declarator patterns, not default values
 				child = pattern
-			case k == paren && (last == tStart || last == tComma) &&
+			case k == paren && (last == tStart || last == tComma || wasRest) &&
 				(c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)),
-				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
+				k == bracket && c.binding && !inInit && (last == tStart || last == tComma || wasRest),
 				k == paren && last == tStart && l.assignedAfter(l.pos-1, c.params == 3),
 				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
@@ -450,8 +452,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			}
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList ||
-				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
-				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
+				k == bracket && c.binding && !inInit && (last == tStart || last == tComma || wasRest) ||
+				k == paren && (last == tStart || last == tComma || wasRest) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && l.assignedAfter(l.pos-1, k == paren && c.params == 3) ||
 				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false))
 			if ch == '(' && k == classBody && !inInit && l.ts && childCtx.params == 0 && (wasDeclName || last == tValue || wasBracketEnd) {
@@ -678,6 +680,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					if k == paren && angles == 0 {
 						pKind = 2
 					}
+					restOp = last == tStart || last == tComma // ...[a] keeps a binding position
 					last = tOp
 				} else {
 					dot, last, stayType = true, tOp, true
@@ -1486,8 +1489,8 @@ func (l *lexer) spacedTypeArgs(i int) bool {
 	if s[end-1] != '>' {
 		return false
 	}
-	if n := skipTrivia(src, end); n < len(src) && strings.IndexByte("(`;),]}", src[n]) < 0 && !bytes.ContainsAny(src[end:n], "\n\r") {
-		return false // type arguments precede a call or a tagged template, or end an instantiation expression (also at EOF or a line break)
+	if n := skipTrivia(src, end); n < len(src) && !bytes.ContainsAny(src[end:n], "\n\r") && !canFollowTypeArgs(src, n) {
+		return false // a b > c comparison, not foo <T>(), foo <T>`x` or an instantiation expression
 	}
 	return typeArgsBody(src[i+1 : end-1])
 }
@@ -1502,6 +1505,29 @@ func (l *lexer) typeArgList(i int) bool {
 	end := skipBalanced(s, i, '<', '>', 0)
 	l.typeArgBudget -= max(0, end-i-512)
 	return s[end-1] == '>' && typeArgsBody(s[i+1:end-1])
+}
+
+// canFollowTypeArgs follows TypeScript's rule for what may come after the
+// '>' of expression type arguments: a call or template, or any token that
+// cannot start an expression or is a binary operator (as, ===, ?, ;, ...).
+func canFollowTypeArgs(src []byte, n int) bool {
+	switch c := src[n]; {
+	case c == '(' || c == '`':
+		return true
+	case c == '<' || c == '>' || c == '+' || c == '-':
+		return false
+	case c == '!':
+		return byteAt(src, n+1) == '='
+	case isIdentStart(c) || c == '\\':
+		switch string(src[n:identEnd(src, n)]) {
+		case "as", "satisfies", "in", "instanceof":
+			return true
+		}
+		return false
+	case isDigit(c) || strings.IndexByte("\"'[{~#@", c) >= 0:
+		return false // starts an operand
+	}
+	return true
 }
 
 // typeArgsBody reports whether the text inside <...> (or its first 512 bytes,
