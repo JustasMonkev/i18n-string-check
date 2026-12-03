@@ -586,7 +586,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tOp // import type { ... } / export type * from
 				}
 			case "class":
-				if next == '{' || isIdentStart(next) {
+				if next == '{' || isIdentStart(next) || next == '\\' {
 					if pending == classBody {
 						innerClass++
 					}
@@ -595,7 +595,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						!(afterNewline && wasReturnWord)
 				}
 			case "interface", "enum":
-				if isIdentStart(next) {
+				if isIdentStart(next) || next == '\\' {
 					last, pending = tBlockKw, typeBody
 					if word[0] == 'e' {
 						pending = enumBody
@@ -840,17 +840,22 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 	if nesting > 2000 {
 		return len(src)
 	}
-	afterCtrl := false // just past an if/while/for/with header: a '/' starts a regex
+	// after is 1 just past an if/while/for/with header (a '/' starts a regex)
+	// and 2 just past an object literal (a '/' divides).
+	after := 0
 	for depth := 0; i < len(src); {
-		ch, wasCtrl := src[i], afterCtrl
-		afterCtrl = false
+		ch, was := src[i], after
+		after = 0
 		switch {
 		case ch <= ' ':
-			afterCtrl = wasCtrl
+			after = was
 			i++
 		case ch == '(' && depth > 0 && open != '<' && isControlWord(wordBefore(src, i)):
 			i = skipBalanced(src, i, '(', ')', nesting+1)
-			afterCtrl = true
+			after = 1
+		case ch == '{' && depth > 0 && open != '<' && objectLiteralAt(src, i):
+			i = skipBalanced(src, i, '{', '}', nesting+1)
+			after = 2
 		case ch == open:
 			depth++
 			i++
@@ -867,8 +872,8 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 			i = skipTemplateBytes(src, i, nesting+1)
 		case ch == '/' && (byteAt(src, i+1) == '/' || byteAt(src, i+1) == '*'):
 			i = skipTrivia(src, i)
-			afterCtrl = wasCtrl
-		case ch == '/' && open != '<' && (wasCtrl || regexCanStart(src, i)):
+			after = was
+		case ch == '/' && open != '<' && was != 2 && (was == 1 || regexCanStart(src, i)):
 			i = skipRegexBytes(src, i)
 		default:
 			i++
@@ -894,9 +899,9 @@ func assignedAfter(src []byte, i int, forHead bool) bool {
 	return hasWord(src, j, "of") || forHead && hasWord(src, j, "in")
 }
 
-// regexCanStart reports whether a '/' at i starts a regex literal, judged by
-// the previous significant byte (an operator or opening bracket).
-func regexCanStart(src []byte, i int) bool {
+// prevSig steps back from i over whitespace and comments, returning the
+// index just after the previous significant byte.
+func prevSig(src []byte, i int) int {
 	for {
 		crossed := false
 		for i > 0 && src[i-1] <= ' ' {
@@ -924,6 +929,29 @@ func regexCanStart(src []byte, i int) bool {
 		}
 		i = lo + open
 	}
+	return i
+}
+
+// objectLiteralAt reports whether the '{' at i opens an object literal (an
+// expression operand) rather than a statement block.
+func objectLiteralAt(src []byte, i int) bool {
+	p := prevSig(src, i)
+	if p == 0 || strings.IndexByte("{};", src[p-1]) >= 0 || src[p-1] == '>' && p >= 2 && src[p-2] == '=' {
+		return false // statement start or arrow body
+	}
+	if w := wordBefore(src, p); len(w) > 0 {
+		return exprKeyword(w) && string(w) != "do" && string(w) != "else" // return { } vs do { }
+	}
+	return regexCanStart(src, i)
+}
+
+// regexCanStart reports whether a '/' at i starts a regex literal, judged by
+// the previous significant byte (an operator or opening bracket).
+func regexCanStart(src []byte, i int) bool {
+	i = prevSig(src, i)
+	if i == 0 {
+		return true
+	}
 	if i >= 2 && (src[i-1] == '+' || src[i-1] == '-') && src[i-2] == src[i-1] {
 		return false // a++ / b: postfix update, then division
 	}
@@ -937,7 +965,7 @@ func regexCanStart(src []byte, i int) bool {
 		}
 		return true
 	}
-	if i == 0 || strings.IndexByte("(,=:[&|?{};+-*%^~<>", src[i-1]) >= 0 {
+	if strings.IndexByte("(,=:[&|?{};+-*%^~<>", src[i-1]) >= 0 {
 		return true // after an operator (including => and relational/shift), an opening bracket or a block
 	}
 	j := i
@@ -1569,8 +1597,7 @@ func (l *lexer) regex() {
 			inClass = false
 		case '/':
 			if !inClass {
-				for l.pos++; l.pos < len(l.src) && isIdentPart(l.src[l.pos]); l.pos++ {
-				}
+				l.pos = identEnd(l.src, l.pos+1) // flags
 				return
 			}
 		}
