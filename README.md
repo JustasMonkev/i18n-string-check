@@ -79,7 +79,7 @@ Flags:
 
 --ext=ts,tsx,js,jsx
     Comma-separated extensions to scan, matched case-insensitively.
-    .mts/.cts use the TypeScript grammar; .mjs/.cjs use JavaScript.
+    .mts/.cts are scanned as TypeScript without JSX; .mjs/.cjs as JavaScript.
     Default: ts,tsx,js,jsx
 
 --exclude=pattern
@@ -108,9 +108,9 @@ Flags:
 2  IO error / parse error / bad args / malformed en.json
 ```
 
-Files are only parsed when a fast pre-scan finds a string that could match a
-translation, so a file with syntax errors is reported (exit `2`) only if it
-also contains a potential match; clean files are skipped without parsing.
+Files are read by a small built-in scanner (pure Go, no C parser). A file the
+scanner cannot read cleanly, such as one with an unterminated string or JSX tag,
+fails with exit `2` only if it also contains a match; otherwise it is skipped.
 
 ## CI Usage
 

@@ -151,7 +151,7 @@ func benchJS(seed int) string {
 }
 
 // BenchmarkPipeline measures the end-to-end scan-and-check path: file
-// discovery, tree-sitter extraction, and index matching, mirroring run().
+// discovery, extraction, and index matching, mirroring run().
 func BenchmarkPipeline(b *testing.B) {
 	corpus := buildBenchCorpus(b, 120)
 	b.ResetTimer()
@@ -187,8 +187,7 @@ func BenchmarkPipelineSimilarity(b *testing.B) {
 }
 
 // BenchmarkPipelineClean measures the common CI case: a project whose source
-// contains no hardcoded translations, so every file can be cleared by the
-// fast pre-scan without parsing.
+// contains no hardcoded translations.
 func BenchmarkPipelineClean(b *testing.B) {
 	corpus := buildBenchCorpusWithFindings(b, 120, false)
 	b.ResetTimer()
@@ -235,10 +234,9 @@ func BenchmarkScanOne(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		// A fresh cache per iteration keeps the measurement honest: nothing
 		// is memoized across iterations.
-		cache := &matchCache{idx: corpus.index, mode: modeSource}
-		result := scanOne(corpus.files[0], 8, modeSource, cache)
-		if result.err != nil {
-			b.Fatal(result.err)
+		m := &matcher{idx: corpus.index, mode: modeSource}
+		if _, err := scanOne(corpus.files[0], 8, m); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

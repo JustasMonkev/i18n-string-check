@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIndexCreationAndLookup(t *testing.T) {
@@ -140,16 +141,19 @@ func TestNestedObjectsFlattenToDotKeys(t *testing.T) {
 	}
 }
 
-func TestCountUniqueHandlesManyUnknownTokens(t *testing.T) {
-	const tokenCount = 10000
-	tokens := make([]string, 0, tokenCount+2)
-	for i := range tokenCount {
-		tokens = append(tokens, "unknown"+strconv.Itoa(i))
+func TestLookupSimilarHandlesManyUnknownWords(t *testing.T) {
+	idx, err := FromBytes([]byte(`{"a":"Hello my name is Justas, And I am Human, I am QA too"}`), 8)
+	if err != nil {
+		t.Fatal(err)
 	}
-	tokens = append(tokens, tokens[0], tokens[tokenCount-1])
-
-	if got := countUnique(tokens); got != tokenCount {
-		t.Fatalf("countUnique() = %d, want %d", got, tokenCount)
+	words := make([]string, 0, 10000)
+	for i := range 10000 {
+		words = append(words, "unknown"+strconv.Itoa(i))
+	}
+	start := time.Now()
+	idx.LookupSimilar(strings.Join(words, " ") + " hello justas human")
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("LookupSimilar took %v for 10000 words; want linear time", elapsed)
 	}
 }
 

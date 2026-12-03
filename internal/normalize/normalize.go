@@ -5,59 +5,33 @@ import (
 	"unicode"
 )
 
-// Normalize prepares English strings for v0.1 matching.
+// Normalize collapses whitespace and lowercases, so literals and translation
+// values compare regardless of case and spacing.
 func Normalize(value string) string {
-	// TODO: Replace with golang.org/x/text/cases.Fold() if/when supporting non-ASCII locale matching.
 	return strings.ToLower(CollapseWhitespace(value))
 }
 
-// CollapseWhitespace trims the string and collapses every whitespace run into
-// a single space, equivalent to strings.Join(strings.Fields(value), " ").
-// Most inputs are already collapsed, so it first scans for a violation and
-// returns the input unchanged (zero allocations) when none is found.
+// CollapseWhitespace trims and collapses every whitespace run into one space.
+// Already-collapsed input, the common case, is returned without allocating.
 func CollapseWhitespace(value string) string {
-	if value == "" {
-		return ""
-	}
 	previousSpace := true // catches a leading space
-	clean := true
 	for _, r := range value {
-		if r == ' ' {
-			if previousSpace {
-				clean = false
-				break
-			}
+		if r == ' ' && !previousSpace {
 			previousSpace = true
-			continue
+		} else if unicode.IsSpace(r) {
+			return strings.Join(strings.Fields(value), " ")
+		} else {
+			previousSpace = false
 		}
-		if unicode.IsSpace(r) {
-			clean = false
-			break
-		}
-		previousSpace = false
 	}
-	// previousSpace still set after the loop means a trailing space.
-	if clean && !previousSpace {
-		return value
+	if previousSpace && value != "" { // trailing space
+		return strings.Join(strings.Fields(value), " ")
 	}
-
-	var out strings.Builder
-	out.Grow(len(value))
-	pendingSpace := false
-	for _, r := range value {
-		if unicode.IsSpace(r) {
-			pendingSpace = out.Len() > 0
-			continue
-		}
-		if pendingSpace {
-			out.WriteByte(' ')
-			pendingSpace = false
-		}
-		out.WriteRune(r)
-	}
-	return out.String()
+	return value
 }
 
+// TrimmedLength is the collapsed length, counting each space twice so short
+// multi-word phrases are not dropped by --min-length.
 func TrimmedLength(value string) int {
 	trimmed := CollapseWhitespace(value)
 	return len(trimmed) + strings.Count(trimmed, " ")
