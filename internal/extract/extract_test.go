@@ -272,6 +272,11 @@ func TestStatementBoundaries(t *testing.T) {
 		{"NBSP after return", "a.tsx", "function View() { return\u00a0<p>Sign in now</p>; }", "Sign in now"},
 		{"NBSP after const", "a.ts", "const\u00a0label = \"Sign in now\";", "Sign in now"},
 		{"comparison with spaces", "a.ts", "if (a < b) { x > (y) }\nconst label = \"Sign in now\";", "Sign in now"},
+		{"division after function in parens", "a.js", `const n = (function(){} / 2); const label = "Sign in now";`, "Sign in now"},
+		{"division after function in brackets", "a.js", `const n = [function(){} / 2]; const label = "Sign in now";`, "Sign in now"},
+		{"division after object method", "a.js", `const n = ({ m() {} }.m / 2); const label = "Sign in now";`, "Sign in now"},
+		{"TSX generic arrow constraint", "a.tsx", `const f = <T extends { label: "Sign in later" }>(x: T) => x; const label = "Sign in now";`, "Sign in now"},
+		{"TSX generic arrow default", "a.tsx", `const f = <T = { label: "Sign in later" },>(x: T) => x; const label = "Sign in now";`, "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)

@@ -303,8 +303,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last = tValue
 		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
 			last = tValue
-		case ch == '<' && !l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
-			l.pos++ // angle-bracket type assertion or generic arrow in .ts
+		case ch == '<' && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
+			l.pos++ // type assertion in .ts, or a generic arrow (in .tsx once JSX is ruled out)
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || (last == tIdent && (src[l.pos-1] > ' ' || spacedTypeArgs(src, l.pos)))):
@@ -363,8 +363,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					} else {
 						endStmt()
 					}
+				} else if k == classBody {
+					last, pending = tStmt, block // the next class member starts
 				} else {
-					last, pending = tStmt, block
+					pending = block // a function body inside an expression ends a value
 				}
 			}
 		case ch == '(' || ch == '[':
