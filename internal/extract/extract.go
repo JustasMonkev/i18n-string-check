@@ -50,6 +50,9 @@ func BytesFiltered(path string, content []byte, minLength int, worth MatchFunc) 
 	if bytes.HasPrefix(content, []byte("\uFEFF")) {
 		l.pos = 3 // byte order mark
 	}
+	if bytes.HasPrefix(content[l.pos:], []byte("#!")) {
+		l.pos = lineEnd(content, l.pos) // hashbang line
+	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".ts", ".mts", ".cts":
 		l.ts = true
@@ -645,6 +648,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tOp
 				}
 			case '>':
+				if angles == 0 && !typeMode && pending == block {
+					last = tOp // greater-than or shift, not a type closer (or class heritage)
+					break
+				}
 				if angles < 64 {
 					extendsMask &^= 1 << angles
 				}
