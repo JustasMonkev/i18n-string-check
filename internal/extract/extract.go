@@ -95,6 +95,7 @@ type ctx struct {
 	typeExpr bool // inside parentheses or brackets of a type: braces are type literals
 	attr     attr
 	params   uint8 // parens only: 1 function parameters, 2 maybe arrow parameters
+	binding  bool  // brackets only: an array binding pattern
 	parenAt  int   // parens only: index of the '('
 }
 
@@ -347,8 +348,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case last == tDecl || k == pattern && !inInit: // nested patterns, but not default values
 				child = pattern
 			case k == paren && (last == tStart || last == tComma) &&
-				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)):
-				child = pattern // a parameter pattern, as in function f({ a })
+				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
+				k == bracket && c.binding && !inInit && (last == tStart || last == tComma):
+				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
 				child = block
@@ -390,6 +392,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				clearType() // a call such as foo<T>(...)
 			}
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
+			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit ||
+				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
+				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -552,7 +557,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			switch ch {
 			case ',':
 				last = tComma
-				if k == enumBody || k == pattern {
+				if k == enumBody || k == pattern || k == bracket && c.binding {
 					inInit = false // next enum member or pattern element
 				}
 				if angles > 0 {
@@ -603,7 +608,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						}
 						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
 					} else {
-						if (k == block && !typeAlias) || k == enumBody || k == pattern || k == classBody {
+						if (k == block && !typeAlias) || k == enumBody || k == pattern || k == classBody || k == bracket && c.binding {
 							inInit = true // enumBody: the whole initializer only computes a value
 						}
 						last = tAssign
@@ -1173,6 +1178,9 @@ func hasWord(src []byte, i int, word string) bool {
 // continuesLine reports whether the token at i continues the previous line's
 // expression, so no semicolon is inserted before it.
 func continuesLine(src []byte, i int) bool {
+	if b := byteAt(src, i); (b == '+' || b == '-') && byteAt(src, i+1) == b {
+		return false // a line break before ++ or -- ends the statement
+	}
 	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0
 }
 
