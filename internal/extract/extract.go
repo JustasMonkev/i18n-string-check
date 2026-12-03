@@ -323,7 +323,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			moduleDone = moduleDone || wasSpecifier
 			last = tValue
 		case ch == '`':
-			l.template(cur, typeMode || typeAlias || c.typeExpr || k == typeBody)
+			tc := cur
+			tc.typed = cur.typed || k == enumBody // strings in ${...} of an enum value are filtered
+			l.template(tc, typeMode || typeAlias || c.typeExpr || k == typeBody)
 			last = tValue
 		case ch == '/' && !last.endsExpr() && last != tGt: // after foo<T>, / divides
 			l.regex()
@@ -372,7 +374,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
-				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3):
+				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
+				(k == paren && last == tComma || last == tAssign) && assignedAfter(src, l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -874,8 +877,18 @@ func regexCanStart(src []byte, i int) bool {
 	for i > 0 && src[i-1] <= ' ' {
 		i--
 	}
-	return i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0 ||
-		src[i-1] == '>' && i >= 2 && src[i-2] == '=' // after an arrow =>
+	if i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
+		return true // after an operator, an opening bracket or an arrow =>
+	}
+	j := i
+	for j > 0 && isIdentPart(src[j-1]) {
+		j--
+	}
+	switch string(src[j:i]) {
+	case "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await", "instanceof":
+		return true // after a keyword that expects an expression
+	}
+	return false
 }
 
 // skipRegexBytes skips a regex literal starting at src[i] == '/'. An

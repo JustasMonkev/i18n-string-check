@@ -483,6 +483,8 @@ func TestDecoratorArgsBalancing(t *testing.T) {
 		{"regex with escaped paren", `@annotate(/\)/, "Sign in now") export class A {}`, ""},
 		{"division stays division", `@annotate(a / 2, "Sign in now") export class A {}`, ""},
 		{"regex after arrow", "@annotate(() => /[(]/.test(x), \"Sign in now\") export class A {}", ""},
+		{"regex after return in callback", "@annotate(function() { return /[(]/.test(x); }, \"Sign in now\") export class A {}", ""},
+		{"division after identifier ending in a keyword", "@annotate(dreturn / 2, \"Sign in now\") export class A {}", ""},
 		{"non-exported class still emits", `@annotate("(", "Sign in now") class A {}`, "Sign in now"},
 		{"exported class method still emits", `@annotate("(", "Filtered out") export class A { m() { return "Sign in now"; } }`, "Sign in now"},
 		{"statement after exported class still emits", `@annotate("(", "Filtered out") export class A {} const label = "Sign in now";`, "Sign in now"},
@@ -768,6 +770,7 @@ func TestLineTerminators(t *testing.T) {
 
 func TestEnumInitializerFiltered(t *testing.T) {
 	for _, tc := range []struct{ name, source string }{
+		{"string in template substitution", "enum E { A = `prefix ${\"Sign in later\"}` }"},
 		{"string after operator", `enum E { A = 1 + "Sign in later".length }`},
 		{"string in second member", `enum E { A = 1, B = 2 + "Sign in later".length, C }`},
 		{"string member value", `enum E { A = "Sign in later" }`},
@@ -831,7 +834,11 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"catch array binding pattern", "a.js", `try {} catch ([{"Sign in now": message}]) {}`, "Sign in now"},
 		{"for-in assignment pattern", "a.js", `let value; for ({"Sign in now": value} in obj) {}`, "Sign in now"},
 		{"later declarator in for header", "a.js", `for (const first = 1, {"Sign in now": label} = obj; false;) {}`, "Sign in now"},
+		{"assignment pattern after comma", "a.js", `let value; (foo(), {"Sign in now": value} = obj);`, "Sign in now"},
+		{"chained assignment pattern", "a.js", `const result = {"Sign in now": value} = obj;`, "Sign in now"},
 		// Object literals stay filtered as keys.
+		{"object after comma in call", "a.js", `f(a, { "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
+		{"object assigned", "a.js", `x = { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},
 		{"for header initializer object", "a.js", `for (let i = 0, j = { "Sign in later": 1 }; i < 1; i++) {} const label = "Sign in now";`, "Sign in now"},
 		{"object in expression in parens", "a.js", `x = ({ "Sign in later": 1 } in y); const label = "Sign in now";`, "Sign in now"},
 		{"array literal statement", "a.js", `[{ "Sign in later": 1 }].forEach(f); const label = "Sign in now";`, "Sign in now"},
