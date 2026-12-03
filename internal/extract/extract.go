@@ -226,7 +226,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	declList := false                            // inside const/let/var: a comma starts the next declarator
 	fnBodyNext := false                          // after the function keyword: its body is the next block
 	heritageEnd := false                         // previous token closed a function body in a class heritage clause
-	innerClass := false                          // a class expression inside another class's heritage clause
+	innerClass := 0                              // class expressions open inside other classes' heritage clauses
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -383,7 +383,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				childCtx.typed = true
 			}
 			arrowBody := child == block && last == tArrow
-			exprBody := arrowBody || (k == block && (inInit || fnExpr))
+			exprBody := arrowBody || (k == block && (inInit || fnExpr || declBody && innerClass > 0))
 			if child == block || declBody {
 				fnExpr = false
 			}
@@ -398,8 +398,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				if k == block {
 					if exprBody {
 						arrowEnd = arrowBody
-						if declBody && innerClass {
-							innerClass, heritageEnd = false, true // the outer class body is next
+						if declBody && innerClass > 0 {
+							innerClass, heritageEnd = innerClass-1, true // the outer class body is next
 						} else if declBody {
 							pending = block
 						} // else a heritage function body: the class body is still pending
@@ -408,8 +408,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					}
 				} else if k == classBody && !inInit {
 					last, pending = tStmt, block // a method ended: the next class member starts
-				} else if declBody && innerClass {
-					innerClass, heritageEnd = false, true // the outer class body is next
+				} else if declBody && innerClass > 0 {
+					innerClass, heritageEnd = innerClass-1, true // the outer class body is next
 				} else if declBody {
 					pending = block // a class expression body ends a value
 				} // a function body inside an expression ends a value
@@ -567,7 +567,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			case "class":
 				if next == '{' || isIdentStart(next) {
-					innerClass = innerClass || pending == classBody
+					if pending == classBody {
+						innerClass++
+					}
 					last, pending = tBlockKw, classBody
 					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !wasExportWord &&
 						!(afterNewline && wasReturnWord)
@@ -666,7 +668,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				case '.':
 					l.pos++
 					dot, last = true, tOp
-					require = wasRequire && byteAt(src, l.skipTrivia()) == '(' // require?.("x")
+					require = wasRequire && strings.IndexByte("(<", byteAt(src, l.skipTrivia())) >= 0 // require?.("x"), require?.<T>("x")
+					if l.ts && byteAt(src, l.skipTrivia()) == '<' {
+						last = tIdent // f?.<T>(): type arguments follow, as after a name
+					}
 				case '?':
 					l.pos++
 					last = tOp

@@ -331,6 +331,8 @@ func TestStatementBoundaries(t *testing.T) {
 		{"class superclass method runs", "a.js", `class A extends class { m() { return "Sign in now" } } {}`, "Sign in now"},
 		{"TS comparison before template", "a.ts", "const left = 1; const n = left<`Sign in now`.length;", "Sign in now"},
 		{"TS template literal type argument", "a.ts", "const x = f<`Sign in later`>(); const label = \"Sign in now\";", "Sign in now"},
+		{"nested class superclasses keep export filter", "a.js", `export class A extends class extends class {} {} { x = "Sign in later"; } const label = "Sign in now";`, "Sign in now"},
+		{"optional generic require call", "a.ts", `const dep = require?.<unknown>("Sign in later"); const label = "Sign in now";`, "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
