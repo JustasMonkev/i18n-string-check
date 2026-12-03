@@ -157,6 +157,7 @@ type lexer struct {
 	typeArgBudget          int // extra bytes long type-argument and parameter scans may use
 	arrowAt                int // cached arrowAfterParen: paren index + 1 and result
 	arrowVal               bool
+	assignAt, assignEnd    int // cached assignedAfter scan: bracket index + 1 and its end
 	ignore                 []bool
 }
 
@@ -389,8 +390,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
-				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
-				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false):
+				k == paren && last == tStart && l.assignedAfter(l.pos-1, c.params == 3),
+				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -447,8 +448,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
-				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
-				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false))
+				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && l.assignedAfter(l.pos-1, k == paren && c.params == 3) ||
+				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false))
 			if ch == '(' && k == classBody && !inInit && l.ts && childCtx.params == 0 && (wasDeclName || last == tValue || wasBracketEnd) {
 				if end, ok := signatureEnd(src, l.pos-1); ok {
 					l.pos, last = end, tValue // f(x: "a"): void; is an erased overload signature
@@ -912,10 +913,19 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 // making them a destructuring assignment target, as in ({ a } = obj); in a
 // for header (forHead) 'in' counts too. The
 // scan is bounded so the whole lexer stays linear.
-func assignedAfter(src []byte, i int, forHead bool) bool {
-	s := src[:min(i+1024, len(src))]
-	end := skipBalanced(s, i, src[i], src[i]+2, 0) // { } or [ ]
-	if s[end-1] != src[i]+2 {
+func (l *lexer) assignedAfter(i int, forHead bool) bool {
+	src := l.src
+	if l.assignAt != i+1 { // scan 1024 bytes plus the per-file budget, once per bracket
+		s := src[:min(i+1024+l.typeArgBudget, len(src))]
+		end := skipBalanced(s, i, src[i], src[i]+2, 0) // { } or [ ]
+		l.typeArgBudget -= max(0, end-i-1024)
+		if s[end-1] != src[i]+2 {
+			end = -1
+		}
+		l.assignAt, l.assignEnd = i+1, end
+	}
+	end := l.assignEnd
+	if end < 0 {
 		return false
 	}
 	j := skipTrivia(src, end)
@@ -1079,11 +1089,9 @@ func identEnd(src []byte, i int) int {
 }
 
 // wordBefore returns the identifier that ends just before i, skipping
-// whitespace, or nil.
+// whitespace and comments, or nil.
 func wordBefore(src []byte, i int) []byte {
-	for i > 0 && src[i-1] <= ' ' {
-		i--
-	}
+	i = prevSig(src, i)
 	j := i
 	for j > 0 && isIdentPart(src[j-1]) {
 		j--

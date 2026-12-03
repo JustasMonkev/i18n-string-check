@@ -910,6 +910,15 @@ func TestLongArrowParameters(t *testing.T) {
 	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
 }
 
+func TestLongAssignmentPattern(t *testing.T) {
+	var b strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&b, ", prop%d: value", i)
+	}
+	src := `let value; ({"Sign in now": value` + b.String() + `} = obj);`
+	requireOneLiteral(t, extractSource(t, "a.js", src, 8), "Sign in now")
+}
+
 func TestTemplateLiteralTypesSkipped(t *testing.T) {
 	for _, tc := range []struct{ name, source string }{
 		{"type alias", "type T = `Sign in later`;"},
@@ -971,6 +980,7 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"object getter then method", "a.js", `const o = { get value() { return 1; }, m({"Sign in now": label}) {} };`, "Sign in now"},
 		{"computed generic method parameter pattern", "a.ts", `class C { ["foo"]<T>({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
 		{"quoted generic method parameter pattern", "a.ts", `class C { "foo"<T>({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
+		{"setter after comment parameter pattern", "a.ts", `const o = { set /* comment */ value({"Sign in now": label}: {y: string}) {} };`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
 		{"generic call object argument", "a.ts", `f<T>({"Sign in later": 1}); const label = "Sign in now";`, "Sign in now"},
