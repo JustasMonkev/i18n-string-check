@@ -343,7 +343,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
-			((src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
+			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
@@ -880,8 +880,20 @@ func assignedAfter(src []byte, i int, forHead bool) bool {
 // the previous significant byte (an operator or opening bracket).
 func regexCanStart(src []byte, i int) bool {
 	for {
+		crossed := false
 		for i > 0 && src[i-1] <= ' ' {
+			crossed = crossed || src[i-1] == '\n'
 			i--
+		}
+		if crossed { // the previous line may end in a // comment
+			ls := max(0, i-1024)
+			if nl := bytes.LastIndexByte(src[ls:i], '\n'); nl >= 0 {
+				ls += nl + 1
+			}
+			if c := lineCommentStart(src[ls:i]); c >= 0 {
+				i = ls + c
+				continue
+			}
 		}
 		if i < 2 || src[i-1] != '/' || src[i-2] != '*' {
 			break
@@ -912,6 +924,34 @@ func regexCanStart(src []byte, i int) bool {
 		return true // after a keyword that expects an expression
 	}
 	return false
+}
+
+// lineCommentStart returns the offset of a // comment in one line of code,
+// skipping strings and block comments, or -1.
+func lineCommentStart(line []byte) int {
+	for j := 0; j < len(line); j++ {
+		switch line[j] {
+		case '"', '\'', '`':
+			q := line[j]
+			for j++; j < len(line) && line[j] != q; j++ {
+				if line[j] == '\\' {
+					j++
+				}
+			}
+		case '/':
+			if j+1 < len(line) && line[j+1] == '/' {
+				return j
+			}
+			if j+1 < len(line) && line[j+1] == '*' {
+				end := bytes.Index(line[j+2:], []byte("*/"))
+				if end < 0 {
+					return -1
+				}
+				j += end + 3
+			}
+		}
+	}
+	return -1
 }
 
 // wordBefore returns the identifier that ends just before i, skipping
