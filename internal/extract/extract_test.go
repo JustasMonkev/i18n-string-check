@@ -370,6 +370,9 @@ func TestStatementBoundaries(t *testing.T) {
 		{"computed object method type parameters", "a.ts", `const o = { ["foo"]<T = {label: "Sign in later"}>() {} }; const label = "Sign in now";`, "Sign in now"},
 		{"generic arrow with nbsp after extends in tsx", "a.tsx", "const f = <T extends\u00a0string>(x: T) => x; const label = \"Sign in now\";", "Sign in now"},
 		{"const generic arrow with nbsp after extends in tsx", "a.tsx", "const f = <const T extends\u00a0string>(x: T) => x; const label = \"Sign in now\";", "Sign in now"},
+		{"comparison before tagged template", "a.ts", "const n = a<tag`Sign in now`;", "Sign in now"},
+		{"escaped type alias name", "a.ts", `type \u{54} = { label: "Sign in later" }; const label = "Sign in now";`, "Sign in now"},
+		{"escaped const name", "a.ts", `const \u0061 = { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
@@ -444,6 +447,7 @@ func TestExportFilterAfterFunctionExpressionBody(t *testing.T) {
 		name, source, want string
 	}{
 		{"arrow declarator followed by sibling", `export const first = () => {}, label = "Sign in now";`, ""},
+		{"escaped export name", `export const \u{61} = "Sign in now";`, ""},
 		{"function expression followed by sibling", `export const first = function() {}, label = "Sign in now";`, ""},
 		{"class expression followed by sibling", `export const first = class {}, label = "Sign in now";`, ""},
 		{"multiline comma continuation", "export const first = () => {}\n, label = \"Sign in now\";", ""},
@@ -884,7 +888,10 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"assignment pattern after throw", "a.js", `let value; function f() { throw {"Sign in now": value} = obj; }`, "Sign in now"},
 		{"assignment pattern in ternary", "a.js", `const r = c ? {"Sign in now": value} = obj : null;`, "Sign in now"},
 		{"array assignment pattern after throw", "a.js", `let value; function f() { throw [{"Sign in now": value}] = obj; }`, "Sign in now"},
+		{"assignment pattern at substitution start", "a.ts", "let value: string; const label = `${ {\"Sign in now\": value} = obj }`;", "Sign in now"},
+		{"array assignment pattern at substitution start", "a.ts", "let value: string; const label = `${ [{\"Sign in now\": value}] = obj }`;", "Sign in now"},
 		// Object literals stay filtered as keys.
+		{"object literal at substitution start", "a.ts", "const label = `${ {\"Sign in later\": 1}.x }` + \"Sign in now\";", "Sign in now"},
 		{"thrown array of objects", "a.js", `function f() { throw [{ "Sign in later": 1 }]; } const label = "Sign in now";`, "Sign in now"},
 		{"ternary object literal", "a.js", `const r = c ? { "Sign in later": 1 } : null; const label = "Sign in now";`, "Sign in now"},
 		{"returned object literal", "a.js", `function f() { return { "Sign in later": 1 }; } const label = "Sign in now";`, "Sign in now"},

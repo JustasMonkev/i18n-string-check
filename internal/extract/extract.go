@@ -343,7 +343,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
-			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
+			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0 &&
+				typeArgsBody(src[l.pos+1:skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0)])) || spacedTypeArgs(src, l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos) ||
 			k == classBody && !inInit && l.ts && (last == tValue || wasBracketEnd) || // "name"<T>() or [key]<T>() method
 			k == object && l.ts && (last == tValue || wasBracketEnd) && spacedTypeArgs(src, l.pos)):
@@ -378,7 +379,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
 				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
-				(k == paren && last == tComma || last == tAssign || last == tOp) && assignedAfter(src, l.pos-1, false):
+				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -436,7 +437,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
-				(k == paren && last == tComma || last == tAssign || last == tOp) && assignedAfter(src, l.pos-1, false))
+				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -472,11 +473,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				return 0 // let an enclosing region claim it
 			}
 			l.pos++
-		case isIdentStart(ch):
+		case isIdentStart(ch) || ch == '\\' && l.peek(1) == 'u':
 			start := l.pos
-			for l.pos < len(src) && isIdentPart(src[l.pos]) && uniSpace(src, l.pos) == 0 && lineTerm(src, l.pos) == 0 {
-				l.pos++
-			}
+			l.pos = identEnd(src, l.pos)
 			prev := last
 			last = tIdent
 			if typeMode && !wasDot {
@@ -579,7 +578,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 
 			case "type":
-				if l.ts && k == block && (!prev.endsExpr() || afterNewline || string(wordBefore(src, start)) == "declare") && isIdentStart(next) &&
+				if l.ts && k == block && (!prev.endsExpr() || afterNewline || string(wordBefore(src, start)) == "declare") && (isIdentStart(next) || next == '\\') &&
 					lineEnd(src[:l.skipTrivia()], l.pos) == l.skipTrivia() { // type Name on one line
 					last, typeAlias = tOp, true
 				} else if cur.exported && (next == '{' || next == '*') {
@@ -964,6 +963,30 @@ func lineCommentStart(line []byte) int {
 		}
 	}
 	return -1
+}
+
+// identEnd returns the end of the identifier at i, including Unicode escapes
+// such as \u0061 and \u{61}, and stopping at Unicode whitespace.
+func identEnd(src []byte, i int) int {
+	for i < len(src) {
+		switch {
+		case src[i] == '\\' && byteAt(src, i+1) == 'u':
+			if byteAt(src, i+2) == '{' {
+				end := bytes.IndexByte(src[i+2:min(i+16, len(src))], '}')
+				if end < 0 {
+					return i + 2
+				}
+				i += end + 3
+			} else {
+				i = min(i+6, len(src))
+			}
+		case isIdentPart(src[i]) && uniSpace(src, i) == 0 && lineTerm(src, i) == 0:
+			i++
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // wordBefore returns the identifier that ends just before i, skipping
@@ -1360,7 +1383,14 @@ func spacedTypeArgs(src []byte, i int) bool {
 	if n := skipTrivia(src, end); n < len(src) && strings.IndexByte("(`;),]}", src[n]) < 0 && !bytes.ContainsAny(src[end:n], "\n\r") {
 		return false // type arguments precede a call or a tagged template, or end an instantiation expression (also at EOF or a line break)
 	}
-	inner, depth := src[i+1:end-1], 0
+	return typeArgsBody(src[i+1 : end-1])
+}
+
+// typeArgsBody reports whether the text inside <...> (or its first 512 bytes,
+// when unclosed) can be a type-argument list: brackets that close early, ';'
+// at the top level, && or || mean a comparison.
+func typeArgsBody(inner []byte) bool {
+	depth := 0
 	for j, b := range inner {
 		switch b {
 		case '(', '[', '{':
