@@ -820,7 +820,10 @@ func decoratorRun(src []byte, i int) (int, bool) {
 		for i < len(src) && (isIdentPart(src[i]) || src[i] == '.') {
 			i++
 		}
-		if i = skipTrivia(src, i); byteAt(src, i) == '(' {
+		if i = skipTrivia(src, i); byteAt(src, i) == '<' { // @dec<T>(...)
+			i = skipTrivia(src, skipBalanced(src, i, '<', '>', 0))
+		}
+		if byteAt(src, i) == '(' {
 			i = skipBalanced(src, i, '(', ')', 0)
 		}
 		i = skipTrivia(src, i)
@@ -1391,8 +1394,17 @@ func spacedTypeArgs(src []byte, i int) bool {
 // at the top level, && or || mean a comparison.
 func typeArgsBody(inner []byte) bool {
 	depth := 0
-	for j, b := range inner {
-		switch b {
+	for j := 0; j < len(inner); j++ {
+		switch b := inner[j]; b {
+		case '"', '\'':
+			e, _ := skipQuotedBytes(inner, j)
+			j = e - 1
+		case '`':
+			j = skipTemplateBytes(inner, j, 0) - 1
+		case '/':
+			if n := byteAt(inner, j+1); n == '/' || n == '*' {
+				j = skipTrivia(inner, j) - 1
+			}
 		case '(', '[', '{':
 			depth++
 		case ')', ']', '}':
