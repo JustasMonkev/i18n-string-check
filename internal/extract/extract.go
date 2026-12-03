@@ -206,6 +206,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	condType := 0
 	dot := false
 	require := false
+	requireTypeArgs := false // require<T>( keeps the require classification
 	asyncKw := false
 	fnKw := false
 	declName := false
@@ -233,6 +234,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	}
 	onNewline := func() {
 		lineBreak = true
+		if k == classBody && last.endsExpr() {
+			inInit = false // ASI ends a class field
+		}
 		if (typeMode || (k == block && (cur != c || typeAlias || inInit))) && (last.endsExpr() || last == tGt) &&
 			(!continuesLine(src, l.skipTrivia()) ||
 				moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
@@ -326,6 +330,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			} else if angles == 0 && last == tTypeOp {
 				angle = angleFnType
 			}
+			requireTypeArgs = requireTypeArgs || wasRequire && angles == 0
 			last, typeMode = tTypeOp, true
 			angles++
 		case ch == '{':
@@ -371,8 +376,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					} else {
 						endStmt()
 					}
-				} else if k == classBody {
-					last, pending = tStmt, block // the next class member starts
+				} else if k == classBody && !inInit {
+					last, pending = tStmt, block // a method ended: the next class member starts
 				} else {
 					pending = block // a function body inside an expression ends a value
 				}
@@ -460,8 +465,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "function":
 				fnKw, declName = true, true
 			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
-				"yield", "extends", "keyof", "with":
+				"yield", "extends", "with":
 				last = tOp
+			case "keyof":
+				if typeAlias || c.typeExpr || k == typeBody {
+					last = tOp // keyof T; elsewhere keyof is a plain name
+				}
 			case "of":
 				if k == paren && (prev == tIdent || prev == tValue) {
 					last = tOp // for (x of xs); elsewhere of is a plain name
@@ -559,6 +568,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				if k == block {
 					endStmt()
 				}
+				if k == classBody {
+					inInit = false
+				}
 			case '.':
 				if next == '.' && l.peek(1) == '.' {
 					l.pos += 2
@@ -591,7 +603,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						}
 						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
 					} else {
-						if (k == block && !typeAlias) || k == enumBody || k == pattern {
+						if (k == block && !typeAlias) || k == enumBody || k == pattern || k == classBody {
 							inInit = true // enumBody: the whole initializer only computes a value
 						}
 						last = tAssign
@@ -657,6 +669,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 				angles = max(angles-1, 0)
 				if angles == 0 {
+					require, requireTypeArgs = requireTypeArgs, false
 					a := angle
 					angle = angleNone
 					switch a {
