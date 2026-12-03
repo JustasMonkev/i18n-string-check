@@ -1,6 +1,8 @@
 package extract
 
 import (
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,6 +262,10 @@ func TestStatementBoundaries(t *testing.T) {
 		{"regex after debugger", "a.js", "debugger\n/}/.test(value); const label = \"Sign in now\";", "Sign in now"},
 		{"regex after break", "a.js", "for (;;) { break\n/}/.test(value) }\nconst label = \"Sign in now\";", "Sign in now"},
 		{"regex after continue", "a.js", "for (;;) { continue\n/}/.test(value) }\nconst label = \"Sign in now\";", "Sign in now"},
+		{"regex after for await header", "a.js", "async function f(){ for await (const x of xs) /}/.test(x); const label = \"Sign in now\"; }", "Sign in now"},
+		{"as called as a function", "a.ts", `const as = (x) => x; as({ label: "Sign in now" });`, "Sign in now"},
+		{"satisfies called as a function", "a.ts", `const satisfies = (x) => x; satisfies({ label: "Sign in now" });`, "Sign in now"},
+		{"as call on next line", "a.ts", "const y = x\nas({ label: \"Sign in now\" });", "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
@@ -686,4 +692,33 @@ func TestEnumInitializerFiltered(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, "a.ts", tc.source+"\nconst label = \"Sign in now\";", 8), "Sign in now")
 		})
 	}
+}
+
+func TestLongJSXTypeArguments(t *testing.T) {
+	for pad := range 12 { // move the old 512-byte cut across every token kind
+		var b strings.Builder
+		for i := range 40 {
+			fmt.Fprintf(&b, "%sprop%d: \"value number %d\"; ", strings.Repeat("x", pad), i, i)
+		}
+		src := `const a = <List<{ ` + b.String() + `}> title="Sign in now" />;`
+		literals := extractSource(t, "a.tsx", src, 8)
+		requireOneLiteral(t, slices.DeleteFunc(literals, func(l Literal) bool { return strings.HasPrefix(l.Literal, "value") }), "Sign in now")
+	}
+}
+
+func TestTemplateLiteralTypesSkipped(t *testing.T) {
+	for _, tc := range []struct{ name, source string }{
+		{"type alias", "type T = `Sign in later`;"},
+		{"parameter type", "function f(x: `Sign in later`) {}"},
+		{"variable type", "let x: `Sign in later` = y;"},
+		{"type member", "interface I { a: `Sign in later` }"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.ts", tc.source+"\nconst label = `Sign in now`;", 8), "Sign in now")
+		})
+	}
+}
+
+func TestOptionalRequireCallSkipped(t *testing.T) {
+	requireOneLiteral(t, extractSource(t, "a.js", `const d = require?.("Sign in later"); const label = "Sign in now";`, 8), "Sign in now")
 }

@@ -46,7 +46,7 @@ func Bytes(path string, content []byte, minLength int) ([]Literal, error) {
 // keeps all), in document order. Malformed source is only an error when the
 // file also yields a literal: a broken file with nothing to report is skipped.
 func BytesFiltered(path string, content []byte, minLength int, worth MatchFunc) ([]Literal, error) {
-	l := &lexer{src: content, path: path, minLength: minLength, worth: worth}
+	l := &lexer{src: content, path: path, minLength: minLength, worth: worth, typeArgBudget: len(content)}
 	if bytes.HasPrefix(content, []byte("\uFEFF")) {
 		l.pos = 3 // byte order mark
 	}
@@ -144,6 +144,7 @@ type lexer struct {
 	triviaStart, triviaEnd int
 	decoratorEnd           int
 	decoratesExp           bool
+	typeArgBudget          int // extra bytes JSX type-argument scans may use
 	ignore                 []bool
 }
 
@@ -289,7 +290,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			moduleDone = moduleDone || wasSpecifier
 			last = tValue
 		case ch == '`':
-			l.template(cur)
+			l.template(cur, typeMode || typeAlias || c.typeExpr || k == typeBody)
 			last = tValue
 		case ch == '/' && !last.endsExpr():
 			l.regex()
@@ -434,8 +435,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "function":
 				fnKw, declName = true, true
 			case "return", "typeof", "instanceof", "in", "of", "new", "delete", "throw",
-				"yield", "await", "extends", "keyof", "with":
+				"yield", "extends", "keyof", "with":
 				last = tOp
+			case "await":
+				last, control = tOp, wasControl && next == '(' // for await (...)
 			case "const", "let", "var":
 				last = tDecl
 			case "debugger", "break", "continue":
@@ -443,7 +446,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tStmt // a regex may start the next statement
 				}
 			case "as", "satisfies":
-				last, typeMode = tTypeOp, true
+				if (prev.endsExpr() || prev == tGt) && !afterNewline {
+					last, typeMode = tTypeOp, true
+				} // otherwise a plain identifier, as in as(x)
 			case "else", "try", "finally", "do":
 				last = tBlockKw
 			case "case":
@@ -461,7 +466,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "from":
 				specifier = k == block && cur.exported
 			case "if", "while", "for":
-				control = next == '('
+				control = next == '(' || word[0] == 'f' && hasWord(src, l.skipTrivia(), "await")
 
 			case "type":
 				if k == block && !prev.endsExpr() && isIdentStart(next) {
@@ -564,6 +569,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				case '.':
 					l.pos++
 					dot, last = true, tOp
+					require = wasRequire && byteAt(src, l.skipTrivia()) == '(' // require?.("x")
 				case '?':
 					l.pos++
 					last = tOp
@@ -1045,6 +1051,11 @@ func lineEnd(src []byte, i int) int {
 	return i
 }
 
+// hasWord reports whether src[i:] starts with word as a whole identifier.
+func hasWord(src []byte, i int, word string) bool {
+	return bytes.HasPrefix(src[i:], []byte(word)) && !isIdentPart(byteAt(src, i+len(word)))
+}
+
 // continuesLine reports whether the token at i continues the previous line's
 // expression, so no semicolon is inserted before it.
 func continuesLine(src []byte, i int) bool {
@@ -1095,7 +1106,9 @@ func (l *lexer) skipQuoted() bool {
 	return ok
 }
 
-func (l *lexer) template(c ctx) {
+// template lexes a template literal. A template literal type (inType) is
+// scanned but never emitted.
+func (l *lexer) template(c ctx, inType bool) {
 	start := l.pos
 	end, hasSubst, ok := scanTemplate(l.src, start, func(open int) int {
 		l.pos = open + 1
@@ -1107,7 +1120,7 @@ func (l *lexer) template(c ctx) {
 		l.fail("unterminated template")
 		return
 	}
-	if !hasSubst {
+	if !hasSubst && !inType {
 		l.emit(start, unquoteJS(string(l.src[start+1:end-1]), '`'), false)
 	}
 }
@@ -1155,7 +1168,15 @@ func (l *lexer) jsxElement(c ctx) bool {
 	}
 	name := src[nameStart:i]
 	if i = skipTrivia(src, i); byteAt(src, i) == '<' { // type arguments: <List<string> ...>
-		i = skipBalanced(src[:min(i+512, len(src))], i, '<', '>', 0)
+		// Scan 512 bytes plus a per-file budget, so long inline types work
+		// and unclosed '<' runs keep the whole scan linear.
+		limit := min(i+512+l.typeArgBudget, len(src))
+		end := skipBalanced(src[:limit], i, '<', '>', 0)
+		l.typeArgBudget -= max(0, end-i-512)
+		if src[end-1] != '>' {
+			return false // not closed within the limit
+		}
+		i = end
 	}
 	if next := skipTrivia(src, i); !strings.ContainsRune(">/{", rune(byteAt(src, next))) && !isIdentStart(byteAt(src, next)) ||
 		bytes.HasPrefix(src[next:], []byte("extends")) && byteAt(src, skipTrivia(src, next+7)) != '=' && next+7 < len(src) &&
