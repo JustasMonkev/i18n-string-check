@@ -220,6 +220,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	typeAlias := false
 	inInit := false
 	fnExpr := false // a function or class expression's body is coming: it ends a value
+	beforeAsync := tStart
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -361,9 +362,6 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				childCtx = ctx{}
 			case object, pattern:
 				childCtx.typed = k == enumBody
-				if k == classBody {
-					childCtx.exported = false
-				}
 			case typeBody:
 				childCtx.typed = true
 			}
@@ -470,10 +468,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "require":
 				require = true
 			case "async":
-				asyncKw = !prev.endsExpr()
+				asyncKw, beforeAsync = !prev.endsExpr(), prev
 			case "function":
 				fnKw, declName = true, true
-				fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !afterExportWord(src, start)
+				p := prev
+				if wasAsync {
+					p = beforeAsync // return async function () {}
+				}
+				fnExpr = fnExpr || k == block && (p == tOp || p == tAssign || p == tComma) && !afterExportWord(src, start)
 			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
 				"yield", "extends", "with":
 				last = tOp

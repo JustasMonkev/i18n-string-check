@@ -302,6 +302,8 @@ func TestStatementBoundaries(t *testing.T) {
 		{"regex after class declaration", "a.js", "class A {}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
 		{"regex after export class", "a.js", "export class A {}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
 		{"regex after export default class", "a.js", "export default class {}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
+		{"division after returned async function", "a.js", `function f(){ return async function(){} / 2; } const label = "Sign in now";`, "Sign in now"},
+		{"regex after async function declaration", "a.js", "async function f(){}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
 		{"regex after export function", "a.js", "export function f(){}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
 		{"regex after export default function", "a.js", "export default function(){}\n/}/.test(s); const label = \"Sign in now\";", "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
@@ -636,20 +638,20 @@ func TestNoSpaceComparisonBeforeCommaAndArrow(t *testing.T) {
 	}
 }
 
-func TestExportedClassFieldObjectLiteral(t *testing.T) {
+// Like the tree-sitter extractor on main, the export filter covers every
+// field initializer of an exported class; method bodies are runtime scopes.
+func TestExportedClassFields(t *testing.T) {
 	for _, tc := range []struct {
 		name, source, want string
 	}{
-		{"ternary object branch", `export class A { x = cond ? { label: "Sign in now" } : null; }`, "Sign in now"},
-		{"logical-or object", `export class A { x = a || { label: "Sign in now" }; }`, "Sign in now"},
-		{"unary-not object", `export class A { x = !{ label: "Sign in now" }; }`, "Sign in now"},
-		{"type-asserted object value", `export class A { x = <Foo>{ label: "Sign in now" }; }`, "Sign in now"},
+		{"object field", `export class A { x = {label: "Sign in now"}; }`, ""},
+		{"ternary object branch", `export class A { x = cond ? { label: "Sign in now" } : null; }`, ""},
+		{"logical-or object", `export class A { x = a || { label: "Sign in now" }; }`, ""},
+		{"type-asserted object value", `export class A { x = <Foo>{ label: "Sign in now" }; }`, ""},
+		{"direct string field", `export class A { title = "Sign in now" }`, ""},
+		{"method body", `export class A { m() { return { label: "Sign in now" } } }`, "Sign in now"},
+		{"non-exported object field", `class A { x = { label: "Sign in now" }; }`, "Sign in now"},
 		{"non-exported type-asserted object key filtered", `class A { x = <Foo>{"Sign in now": true}; }`, ""},
-		{"exported type-asserted object key filtered", `export class A { x = <Foo>{"Sign in now": true}; }`, ""},
-		{"exported ternary object key filtered", `export class A { x = cond ? {"Sign in now": true} : null; }`, ""},
-		// Known limitation, also in earlier versions: the export filter covers
-		// direct string fields of an exported class.
-		{"known limitation: exported direct string field is filtered", `export class A { title = "Sign in now" }`, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			literals := extractSource(t, "a.ts", tc.source, 8)
