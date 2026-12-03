@@ -366,7 +366,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				} else {
 					angle = angleExpr
 				}
-				angleDecl = wasDeclName || wasFnKw
+				angleDecl = wasDeclName || wasFnKw || (k == classBody && !inInit || k == object) && (last == tValue || wasBracketEnd)
 			} else if angles == 0 && last == tTypeOp {
 				angle = angleFnType
 			}
@@ -449,6 +449,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
 				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false))
+			if ch == '(' && k == classBody && !inInit && l.ts && childCtx.params == 0 && (wasDeclName || last == tValue || wasBracketEnd) {
+				if end, ok := signatureEnd(src, l.pos-1); ok {
+					l.pos, last = end, tValue // f(x: "a"): void; is an erased overload signature
+					break
+				}
+			}
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -838,8 +844,8 @@ func (l *lexer) decoratesExport() bool {
 func decoratorRun(src []byte, i int) (int, bool) {
 	for byteAt(src, i) == '@' {
 		i = identEnd(src, skipTrivia(src, i+1))
-		for byteAt(src, i) == '.' { // @a.b.c
-			i = identEnd(src, i+1)
+		for j := skipTrivia(src, i); byteAt(src, j) == '.'; j = skipTrivia(src, i) { // @a.b.c, @a . b
+			i = identEnd(src, skipTrivia(src, j+1))
 		}
 		if i = skipTrivia(src, i); byteAt(src, i) == '<' { // @dec<T>(...)
 			i = skipTrivia(src, skipBalanced(src, i, '<', '>', 0))
@@ -1544,6 +1550,61 @@ func (l *lexer) arrowAfterParen(i int) bool {
 	}
 	l.arrowAt, l.arrowVal = i+1, ok
 	return ok
+}
+
+// signatureEnd reports whether the parameter list at i ends a bodyless
+// method signature (an overload or ambient declaration), returning where the
+// signature ends: at its ';' or '}', or before the line break that ends it.
+func signatureEnd(src []byte, i int) (int, bool) {
+	s := src[:min(i+1024, len(src))]
+	j := skipBalanced(s, i, '(', ')', 0)
+	if s[j-1] != ')' {
+		return 0, false
+	}
+	atom, typed := true, false
+	for j < len(s) {
+		k := skipTrivia(s, j)
+		if k >= len(s) {
+			return 0, false
+		}
+		c := s[k]
+		if atom && bytes.ContainsAny(s[j:k], "\n\r") && strings.IndexByte("|&.<{=?:", c) < 0 {
+			return j, true // ASI ends the signature
+		}
+		j = k
+		switch {
+		case c == ';' || c == '}':
+			return j, true
+		case c == '{':
+			if atom {
+				return 0, false // a method body; after ':' or an operator it is an object type
+			}
+			j, atom = skipBalanced(s, j, '{', '}', 0), true
+		case c == ':' && !typed:
+			j, atom, typed = j+1, false, true
+		case c == '(':
+			j, atom = skipBalanced(s, j, '(', ')', 0), true
+		case c == '[' || c == '<':
+			j, atom = skipBalanced(s, j, c, c+2, 0), true // [ ] or < >
+		case c == '"' || c == '\'':
+			j, _ = skipQuotedBytes(s, j)
+			atom = true
+		case c == '`':
+			j, atom = skipTemplateBytes(s, j, 0), true
+		case c == '=' && byteAt(s, j+1) == '>':
+			j, atom = j+2, false
+		case strings.IndexByte("|&?:,.", c) >= 0:
+			j, atom = j+1, false
+		case isIdentStart(c) || c == '\\':
+			j, atom = identEnd(s, j), true
+		default:
+			j, atom = j+1, true
+		}
+		if !typed && atom {
+			return 0, false // only a return type may follow the parameters
+		}
+	}
+	return 0, false
 }
 
 // bodyAfterParen reports whether the parenthesized list at i is followed by a
