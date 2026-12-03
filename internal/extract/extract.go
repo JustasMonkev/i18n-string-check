@@ -433,7 +433,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
-				(k == paren && last == tComma || last == tAssign || wasReturnWord) && assignedAfter(src, l.pos-1, false))
+				(k == paren && last == tComma || last == tAssign || last == tOp) && assignedAfter(src, l.pos-1, false))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -574,7 +574,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 
 			case "type":
-				if l.ts && k == block && (!prev.endsExpr() || afterNewline) && isIdentStart(next) &&
+				if l.ts && k == block && (!prev.endsExpr() || afterNewline || string(wordBefore(src, start)) == "declare") && isIdentStart(next) &&
 					lineEnd(src[:l.skipTrivia()], l.pos) == l.skipTrivia() { // type Name on one line
 					last, typeAlias = tOp, true
 				} else if cur.exported && (next == '{' || next == '*') {
@@ -894,7 +894,10 @@ func regexCanStart(src []byte, i int) bool {
 		}
 		i = lo + open
 	}
-	if i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
+	if i >= 2 && (src[i-1] == '+' || src[i-1] == '-') && src[i-2] == src[i-1] {
+		return false // a++ / b: postfix update, then division
+	}
+	if i == 0 || strings.IndexByte("(,=:[!&|?{;+-*%^~<", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
 		return true // after an operator, an opening bracket or an arrow =>
 	}
 	j := i
@@ -909,6 +912,19 @@ func regexCanStart(src []byte, i int) bool {
 		return true // after a keyword that expects an expression
 	}
 	return false
+}
+
+// wordBefore returns the identifier that ends just before i, skipping
+// whitespace, or nil.
+func wordBefore(src []byte, i int) []byte {
+	for i > 0 && src[i-1] <= ' ' {
+		i--
+	}
+	j := i
+	for j > 0 && isIdentPart(src[j-1]) {
+		j--
+	}
+	return src[j:i]
 }
 
 // controlHeaderEnd reports whether the ')' at i closes an if, while, for or
@@ -1484,6 +1500,17 @@ func (l *lexer) jsxElement(c ctx) bool {
 		bytes.HasPrefix(src[next:], []byte("extends")) && byteAt(src, skipTrivia(src, next+7)) != '=' && next+7 < len(src) &&
 			(src[next+7] <= ' ' || src[next+7] == '/') {
 		return false // a generic arrow function such as <T,>(...) or <T extends U>(...)
+	}
+	if string(name) == "const" && isIdentStart(byteAt(src, skipTrivia(src, i))) {
+		j := skipTrivia(src, i)
+		for j < len(src) && isIdentPart(src[j]) {
+			j++
+		}
+		j = skipTrivia(src, j)
+		if v := byteAt(src, skipTrivia(src, j+1)); byteAt(src, j) == ',' || hasWord(src, j, "extends") ||
+			byteAt(src, j) == '=' && v != '"' && v != '\'' && v != '{' && v != '<' {
+			return false // a const type parameter: <const T,>(...), <const T extends U>(...)
+		}
 	}
 	l.pos = i
 	c.attr = noAttr // attributes belong to the nearest element only
