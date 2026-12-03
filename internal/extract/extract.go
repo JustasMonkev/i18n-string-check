@@ -799,6 +799,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case '+', '-':
 				if next == ch {
 					l.pos++ // ++ and -- leave the expression state alone
+					if afterNewline {
+						last = tOp // postfix ++/-- cannot follow a line break, so this is prefix: foo()\n++/x/.lastIndex
+					}
 				} else {
 					last = tOp
 				}
