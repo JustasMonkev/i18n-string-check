@@ -266,6 +266,12 @@ func TestStatementBoundaries(t *testing.T) {
 		{"as called as a function", "a.ts", `const as = (x) => x; as({ label: "Sign in now" });`, "Sign in now"},
 		{"satisfies called as a function", "a.ts", `const satisfies = (x) => x; satisfies({ label: "Sign in now" });`, "Sign in now"},
 		{"as call on next line", "a.ts", "const y = x\nas({ label: \"Sign in now\" });", "Sign in now"},
+		{"regex after void", "a.js", `void /}/.test(value); const label = "Sign in now";`, "Sign in now"},
+		{"JSX after void", "a.jsx", `void <p>Sign in now</p>;`, "Sign in now"},
+		{"void type ends type alias", "a.ts", "type A = B extends C ? D :\n  void\n\nconst label = \"Sign in now\"", "Sign in now"},
+		{"NBSP after return", "a.tsx", "function View() { return\u00a0<p>Sign in now</p>; }", "Sign in now"},
+		{"NBSP after const", "a.ts", "const\u00a0label = \"Sign in now\";", "Sign in now"},
+		{"comparison with spaces", "a.ts", "if (a < b) { x > (y) }\nconst label = \"Sign in now\";", "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
@@ -721,4 +727,27 @@ func TestTemplateLiteralTypesSkipped(t *testing.T) {
 
 func TestOptionalRequireCallSkipped(t *testing.T) {
 	requireOneLiteral(t, extractSource(t, "a.js", `const d = require?.("Sign in later"); const label = "Sign in now";`, 8), "Sign in now")
+}
+
+func TestSpacedGenericCallArguments(t *testing.T) {
+	requireOneLiteral(t, extractSource(t, "a.ts", `const x = foo <{ label: "Sign in later" }>(); const label = "Sign in now";`, 8), "Sign in now")
+}
+
+func TestDestructuringPatternKeys(t *testing.T) {
+	for _, tc := range []struct{ name, path, source, want string }{
+		{"nested pattern", "a.js", `const { nested: { "Sign in now": value } } = obj;`, "Sign in now"},
+		{"function parameter", "a.js", `function f({ "Sign in now": value }) {}`, "Sign in now"},
+		{"arrow parameter", "a.js", `const f = ({ "Sign in now": value }) => value;`, "Sign in now"},
+		{"typed arrow parameter", "a.ts", `const f = ({ "Sign in now": value }): string => value;`, "Sign in now"},
+		{"method parameter", "a.js", `class A { m({ "Sign in now": value }) {} }`, "Sign in now"},
+		// Object literals stay filtered as keys.
+		{"call argument", "a.js", `f({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
+		{"pattern default value", "a.js", `const { a = { "Sign in later": 1 } } = o; const label = "Sign in now";`, "Sign in now"},
+		{"parameter default value", "a.js", `function f(a = g({ "Sign in later": 1 })) {} const label = "Sign in now";`, "Sign in now"},
+		{"arrow body object", "a.js", `const f = (x) => ({ "Sign in later": x }); const label = "Sign in now";`, "Sign in now"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
+		})
+	}
 }

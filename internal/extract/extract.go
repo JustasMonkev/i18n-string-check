@@ -88,6 +88,8 @@ type ctx struct {
 	typed    bool // inside a TypeScript type member or enum assignment
 	typeExpr bool // inside parentheses or brackets of a type: braces are type literals
 	attr     attr
+	params   uint8 // parens only: 1 function parameters, 2 maybe arrow parameters
+	parenAt  int   // parens only: index of the '('
 }
 
 type attr uint8
@@ -251,6 +253,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos++
 			continue
 		}
+		if n := uniSpace(src, l.pos); n > 0 {
+			l.pos += n
+			continue
+		}
 		if ch == '/' && l.peek(1) == '/' {
 			l.pos = lineEnd(src, l.pos) // the line break itself may end a statement
 			continue
@@ -301,7 +307,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos++ // angle-bracket type assertion or generic arrow in .ts
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
-		case ch == '<' && (typeMode || typeAlias || c.typeExpr || (last == tIdent && src[l.pos-1] > ' ')):
+		case ch == '<' && (typeMode || typeAlias || c.typeExpr || (last == tIdent && (src[l.pos-1] > ' ' || spacedTypeArgs(src, l.pos)))):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
 				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
@@ -325,8 +331,11 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				child = pending
 			case last == tTypeOp || k == typeBody || (k == block && typeAlias) || c.typeExpr:
 				child = typeBody
-			case last == tDecl:
+			case last == tDecl || k == pattern && !inInit: // nested patterns, but not default values
 				child = pattern
+			case k == paren && (last == tStart || last == tComma) &&
+				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)):
+				child = pattern // a parameter pattern, as in function f({ a })
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
 				child = block
@@ -368,6 +377,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
 			if ch == '(' {
 				prevBeforeParen := last
+				childCtx.params, childCtx.parenAt = 0, l.pos-1
+				if wasFnKw || wasDeclName {
+					childCtx.params = 1
+				} else if !last.endsExpr() || wasAsync {
+					childCtx.params = 2
+				}
 				pk := l.code(paren, childCtx, wasRequire, ')')
 				arrowParams = !prevBeforeParen.endsExpr() || wasAsync
 				arrowUnambig = wasAsync || (prevBeforeParen != tGt && !prevBeforeParen.endsExpr() && pk == 2)
@@ -395,7 +410,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos++
 		case isIdentStart(ch):
 			start := l.pos
-			for l.pos < len(src) && isIdentPart(src[l.pos]) {
+			for l.pos < len(src) && isIdentPart(src[l.pos]) && uniSpace(src, l.pos) == 0 {
 				l.pos++
 			}
 			prev := last
@@ -437,6 +452,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "return", "typeof", "instanceof", "in", "of", "new", "delete", "throw",
 				"yield", "extends", "keyof", "with":
 				last = tOp
+			case "void":
+				if !typeAlias && !c.typeExpr {
+					last = tOp // void x; as a type, void ends the type
+				}
 			case "await":
 				last, control = tOp, wasControl && next == '(' // for await (...)
 			case "const", "let", "var":
@@ -510,8 +529,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			switch ch {
 			case ',':
 				last = tComma
-				if k == enumBody {
-					inInit = false // next enum member
+				if k == enumBody || k == pattern {
+					inInit = false // next enum member or pattern element
 				}
 				if angles > 0 {
 					if angles < 64 {
@@ -558,7 +577,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						}
 						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
 					} else {
-						if (k == block && !typeAlias) || k == enumBody {
+						if (k == block && !typeAlias) || k == enumBody || k == pattern {
 							inInit = true // enumBody: the whole initializer only computes a value
 						}
 						last = tAssign
@@ -1051,6 +1070,67 @@ func lineEnd(src []byte, i int) int {
 	return i
 }
 
+// uniSpace returns the length of the non-ASCII JavaScript whitespace (a
+// Unicode space separator or U+FEFF) at i, or 0 if there is none.
+func uniSpace(src []byte, i int) int {
+	if byteAt(src, i) < 0x80 {
+		return 0
+	}
+	r, n := utf8.DecodeRune(src[i:])
+	if r == '\uFEFF' || unicode.Is(unicode.Zs, r) {
+		return n
+	}
+	return 0
+}
+
+// spacedTypeArgs reports whether the '<' at i, after whitespace, opens the
+// type arguments of a call, as in foo <T>(): a short balanced list followed
+// by '('. Brackets that close early, ';', && or || mean a comparison.
+func spacedTypeArgs(src []byte, i int) bool {
+	s := src[:min(i+512, len(src))]
+	end := skipBalanced(s, i, '<', '>', 0)
+	if s[end-1] != '>' || byteAt(src, skipTrivia(src, end)) != '(' {
+		return false
+	}
+	inner, depth := src[i+1:end-1], 0
+	for j, b := range inner {
+		switch b {
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth--; depth < 0 {
+				return false
+			}
+		case ';':
+			return false
+		case '&', '|':
+			if byteAt(inner, j+1) == b {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// arrowAfterParen reports whether the parenthesized list at i is followed by
+// '=>' (or a return type and '=>'), making it arrow function parameters.
+// The scan is bounded so the whole lexer stays linear.
+func arrowAfterParen(src []byte, i int) bool {
+	s := src[:min(i+1024, len(src))]
+	end := skipBalanced(s, i, '(', ')', 0)
+	if s[end-1] != ')' {
+		return false
+	}
+	j := skipTrivia(src, end)
+	switch byteAt(src, j) {
+	case '=':
+		return byteAt(src, j+1) == '>'
+	case ':':
+		return hasReturnTypeArrow(src, j+1, true)
+	}
+	return false
+}
+
 // hasWord reports whether src[i:] starts with word as a whole identifier.
 func hasWord(src []byte, i int, word string) bool {
 	return bytes.HasPrefix(src[i:], []byte(word)) && !isIdentPart(byteAt(src, i+len(word)))
@@ -1081,6 +1161,8 @@ func skipTrivia(src []byte, i int) int {
 			i++
 		case lineTerm(src, i) == 3:
 			i += 3
+		case uniSpace(src, i) > 0:
+			i += uniSpace(src, i)
 		case src[i] == '/' && byteAt(src, i+1) == '/':
 			i = lineEnd(src, i)
 		case src[i] == '/' && byteAt(src, i+1) == '*':
