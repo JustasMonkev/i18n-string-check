@@ -1320,8 +1320,11 @@ func uniSpace(src []byte, i int) int {
 func spacedTypeArgs(src []byte, i int) bool {
 	s := src[:min(i+512, len(src))]
 	end := skipBalanced(s, i, '<', '>', 0)
-	if next := byteAt(src, skipTrivia(src, end)); s[end-1] != '>' || strings.IndexByte("(`;),]}", next) < 0 {
-		return false // type arguments precede a call or a tagged template, or end an instantiation expression
+	if s[end-1] != '>' {
+		return false
+	}
+	if n := skipTrivia(src, end); n < len(src) && strings.IndexByte("(`;),]}", src[n]) < 0 && !bytes.ContainsAny(src[end:n], "\n\r") {
+		return false // type arguments precede a call or a tagged template, or end an instantiation expression (also at EOF or a line break)
 	}
 	inner, depth := src[i+1:end-1], 0
 	for j, b := range inner {
@@ -1507,7 +1510,13 @@ func (l *lexer) jsxElement(c ctx) bool {
 			j++
 		}
 		j = skipTrivia(src, j)
-		if v := byteAt(src, skipTrivia(src, j+1)); byteAt(src, j) == ',' || hasWord(src, j, "extends") ||
+		v := skipTrivia(src, j+1)
+		if v < len(src) && src[v] == '{' && byteAt(src, j) == '=' { // <const T = {a: string},> vs <const T={x}>
+			if e := skipTrivia(src, skipBalanced(src[:min(v+512, len(src))], v, '{', '}', 0)); byteAt(src, e) == ',' {
+				return false
+			}
+		}
+		if v := byteAt(src, v); byteAt(src, j) == ',' || hasWord(src, j, "extends") ||
 			byteAt(src, j) == '=' && v != '"' && v != '\'' && v != '{' && v != '<' {
 			return false // a const type parameter: <const T,>(...), <const T extends U>(...)
 		}
