@@ -1515,8 +1515,15 @@ func (l *lexer) jsxElement(c ctx) bool {
 		}
 		j = skipTrivia(src, j)
 		v := skipTrivia(src, j+1)
-		if v < len(src) && src[v] == '{' && byteAt(src, j) == '=' { // <const T = {a: string},> vs <const T={x}>
-			e := skipTrivia(src, skipBalanced(src[:min(v+512, len(src))], v, '{', '}', 0))
+		if v < len(src) && strings.IndexByte("{<\"'", src[v]) >= 0 && byteAt(src, j) == '=' { // <const T = {a: string},> vs <const T={x}>
+			var e int
+			switch b := src[v]; b {
+			case '"', '\'':
+				e, _ = skipQuotedBytes(src, v)
+			default:
+				e = skipBalanced(src[:min(v+512, len(src))], v, b, b+2, 0) // { } or < >
+			}
+			e = skipTrivia(src, e)
 			if p := skipTrivia(src, e+1); byteAt(src, e) == ',' || byteAt(src, e) == '>' && byteAt(src, p) == '(' && arrowAfterParen(src, p) {
 				return false // a list continues, or the list ends before arrow parameters: <const T = {}>(x) =>
 			}
