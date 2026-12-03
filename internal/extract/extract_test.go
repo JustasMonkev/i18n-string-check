@@ -1035,6 +1035,7 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"setter after nbsp parameter pattern", "a.ts", "const o = { set\u00a0value({\"Sign in now\": x}: {y: string}) {} };", "Sign in now"},
 		{"optional class method", "a.ts", `class C { f?({"Sign in now": x}: {"Sign in now": string}) {} }`, "Sign in now"},
 		{"optional generic class method", "a.tsx", `class C { f?<T>({"Sign in now": x}: {"Sign in now": T}) {} }`, "Sign in now"},
+		{"assignment pattern with JSX default", "a.tsx", `let label, element; ([{"Sign in now": label}, element = <div>]</div>] = xs);`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"spread array argument", "a.js", `f(...[{"Sign in later": 1}]); const label = "Sign in now";`, "Sign in now"},
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},

@@ -965,7 +965,7 @@ func (l *lexer) assignedAfter(i int, forHead bool) bool {
 	src := l.src
 	if l.assignAt != i+1 { // scan 1024 bytes plus the per-file budget, once per bracket
 		s := src[:min(i+1024+l.typeArgBudget, len(src))]
-		end := skipBalanced(s, i, src[i], src[i]+2, 0) // { } or [ ]
+		end := skipBal(s, i, src[i], src[i]+2, 0, l.jsx) // { } or [ ], past JSX defaults like <p>]</p>
 		l.typeArgBudget -= max(0, end-i-1024)
 		if s[end-1] != src[i]+2 {
 			end = -1
