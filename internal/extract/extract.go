@@ -343,7 +343,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
-			((src[l.pos-1] > ' ' && l.peek(1) != '(' && l.peek(1) != '`') || spacedTypeArgs(src, l.pos)) ||
+			((src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
@@ -375,7 +375,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
 				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
-				(k == paren && last == tComma || last == tAssign || wasReturnWord) && assignedAfter(src, l.pos-1, false):
+				(k == paren && last == tComma || last == tAssign || last == tOp) && assignedAfter(src, l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -901,9 +901,40 @@ func regexCanStart(src []byte, i int) bool {
 	for j > 0 && isIdentPart(src[j-1]) {
 		j--
 	}
+	if src[i-1] == ')' {
+		return controlHeaderEnd(src, i-1) // if (x) /re/ is a regex, (a) / b is division
+	}
 	switch string(src[j:i]) {
 	case "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await", "instanceof":
 		return true // after a keyword that expects an expression
+	}
+	return false
+}
+
+// controlHeaderEnd reports whether the ')' at i closes an if, while, for or
+// with header, searching back for its '(' within a bounded window.
+func controlHeaderEnd(src []byte, i int) bool {
+	depth := 0
+	for j := i; j >= max(0, i-1024); j-- {
+		switch src[j] {
+		case ')':
+			depth++
+		case '(':
+			if depth--; depth == 0 {
+				for j > 0 && src[j-1] <= ' ' {
+					j--
+				}
+				w := j
+				for w > 0 && isIdentPart(src[w-1]) {
+					w--
+				}
+				switch string(src[w:j]) {
+				case "if", "while", "for", "with":
+					return true
+				}
+				return false
+			}
+		}
 	}
 	return false
 }
