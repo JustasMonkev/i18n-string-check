@@ -221,6 +221,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	inInit := false
 	fnExpr := false // a function or class expression's body is coming: it ends a value
 	beforeAsync := tStart
+	exportWord, asyncAfterExport := false, false // export/default just before: a declaration follows
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -237,8 +238,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	}
 	onNewline := func() {
 		lineBreak = true
-		if k == classBody && last.endsExpr() {
-			inInit = false // ASI ends a class field
+		if next := l.skipTrivia(); k == classBody && last.endsExpr() && !continuesLine(src, next) &&
+			!(last == tCloseParen && byteAt(src, next) == '{') {
+			inInit = false // ASI ends a class field, but not before a function body
 		}
 		if (typeMode || (k == block && (cur != c || typeAlias || inInit))) && (last.endsExpr() || last == tGt) &&
 			(!continuesLine(src, l.skipTrivia()) ||
@@ -292,6 +294,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		wasDot, wasRequire, wasControl, wasSpecifier, wasAsync, wasFnKw, wasDeclName, wasFnTypeParams, afterNewline := dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
+		wasExportWord := exportWord
+		exportWord = false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -468,14 +472,14 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "require":
 				require = true
 			case "async":
-				asyncKw, beforeAsync = !prev.endsExpr(), prev
+				asyncKw, beforeAsync, asyncAfterExport = !prev.endsExpr(), prev, wasExportWord
 			case "function":
 				fnKw, declName = true, true
-				p := prev
+				p, decl := prev, wasExportWord
 				if wasAsync {
-					p = beforeAsync // return async function () {}
+					p, decl = beforeAsync, asyncAfterExport // return async function () {}
 				}
-				fnExpr = fnExpr || k == block && (p == tOp || p == tAssign || p == tComma) && !afterExportWord(src, start)
+				fnExpr = fnExpr || k == block && (p == tOp || p == tAssign || p == tComma) && !decl
 			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
 				"yield", "extends", "with":
 				last = tOp
@@ -508,10 +512,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "case":
 				last, caseLabel = tOp, k == block
 			case "default":
-				last, caseLabel = tOp, k == block && next == ':'
+				last, caseLabel, exportWord = tOp, k == block && next == ':', true
 			case "import", "export":
 				if next != '(' && next != '.' {
-					last = tOp
+					last, exportWord = tOp, word[0] == 'e'
 					if k == block {
 						cur.exported = true
 						specifier = word[0] == 'i'
@@ -531,7 +535,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "class":
 				if next == '{' || isIdentStart(next) {
 					last, pending = tBlockKw, classBody
-					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !afterExportWord(src, start)
+					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !wasExportWord
 				}
 			case "interface", "enum":
 				if isIdentStart(next) {
@@ -1176,16 +1180,6 @@ func arrowAfterParen(src []byte, i int) bool {
 		return hasReturnTypeArrow(src, j+1, true)
 	}
 	return false
-}
-
-// afterExportWord reports whether the token before i is export or default,
-// so a function keyword at i starts a declaration, not an expression.
-func afterExportWord(src []byte, i int) bool {
-	j := i
-	for j > 0 && src[j-1] <= ' ' {
-		j--
-	}
-	return bytes.HasSuffix(src[:j], []byte("export")) || bytes.HasSuffix(src[:j], []byte("default"))
 }
 
 // hasWord reports whether src[i:] starts with word as a whole identifier.
