@@ -337,6 +337,8 @@ func TestStatementBoundaries(t *testing.T) {
 		{"division after instantiation expression", "a.ts", `const n = foo<string> / 2; const label = "Sign in now";`, "Sign in now"},
 		{"function declaration after return async line break", "a.js", "function f(){ return async\nfunction g(){}\n/}/.test(value); } const label = \"Sign in now\";", "Sign in now"},
 		{"type args after computed callee and comment", "a.ts", `const x = foo["bar"] /* comment */ <{label: "Sign in later"}>(); const label = "Sign in now";`, "Sign in now"},
+		{"block after return line break", "a.js", "function f(){ return\n{}\n/}/.test(x); } const label = \"Sign in now\";", "Sign in now"},
+		{"type args before tagged template", "a.ts", "const t = (tag)<{tag: \"Sign in later\"}>`hello`; const label = \"Sign in now\";", "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
@@ -828,7 +830,9 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"catch binding pattern", "a.js", `try {} catch ({"Sign in now": message}) {}`, "Sign in now"},
 		{"catch array binding pattern", "a.js", `try {} catch ([{"Sign in now": message}]) {}`, "Sign in now"},
 		{"for-in assignment pattern", "a.js", `let value; for ({"Sign in now": value} in obj) {}`, "Sign in now"},
+		{"later declarator in for header", "a.js", `for (const first = 1, {"Sign in now": label} = obj; false;) {}`, "Sign in now"},
 		// Object literals stay filtered as keys.
+		{"for header initializer object", "a.js", `for (let i = 0, j = { "Sign in later": 1 }; i < 1; i++) {} const label = "Sign in now";`, "Sign in now"},
 		{"object in expression in parens", "a.js", `x = ({ "Sign in later": 1 } in y); const label = "Sign in now";`, "Sign in now"},
 		{"array literal statement", "a.js", `[{ "Sign in later": 1 }].forEach(f); const label = "Sign in now";`, "Sign in now"},
 		{"later declarator object value", "a.js", `const a = 1, b = { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},

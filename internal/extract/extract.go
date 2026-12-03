@@ -244,6 +244,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	}
 	onNewline := func() {
 		lineBreak = true
+		if returnWord {
+			last = tStmt // return/yield then a line break: the statement ends
+		}
 		if next := l.skipTrivia(); k == classBody && last.endsExpr() && !continuesLine(src, next) &&
 			!(last == tCloseParen && byteAt(src, next) == '{') {
 			inInit = false // ASI ends a class field, but not before a function body
@@ -364,7 +367,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				child = pending
 			case last == tTypeOp || k == typeBody || (k == block && typeAlias) || c.typeExpr:
 				child = typeBody
-			case last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList: // nested and later declarator patterns, not default values
+			case last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList: // nested and later declarator patterns, not default values
 				child = pattern
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
@@ -423,7 +426,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				clearType() // a call such as foo<T>(...)
 			}
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
-			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList ||
+			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3))
@@ -535,7 +538,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "await":
 				last, control = tOp, wasControl && next == '(' // for await (...)
 			case "const", "let", "var":
-				last, declList = tDecl, declList || k == block
+				last, declList = tDecl, declList || k == block || k == paren && c.params == 3
 			case "debugger", "break", "continue":
 				if k == block {
 					last = tStmt // a regex may start the next statement
@@ -626,7 +629,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					pKind = 1
 				}
 			case ';':
-				last = tStmt
+				last, declList = tStmt, false // also ends a for header's declarations
 				if k == block {
 					endStmt()
 				}
@@ -1240,8 +1243,8 @@ func uniSpace(src []byte, i int) int {
 func spacedTypeArgs(src []byte, i int) bool {
 	s := src[:min(i+512, len(src))]
 	end := skipBalanced(s, i, '<', '>', 0)
-	if s[end-1] != '>' || byteAt(src, skipTrivia(src, end)) != '(' {
-		return false
+	if next := byteAt(src, skipTrivia(src, end)); s[end-1] != '>' || next != '(' && next != '`' {
+		return false // type arguments precede a call or a tagged template
 	}
 	inner, depth := src[i+1:end-1], 0
 	for j, b := range inner {
