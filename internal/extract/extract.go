@@ -499,7 +499,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				control = next == '(' || word[0] == 'f' && hasWord(src, l.skipTrivia(), "await")
 
 			case "type":
-				if k == block && !prev.endsExpr() && isIdentStart(next) {
+				if k == block && (!prev.endsExpr() || afterNewline) && isIdentStart(next) {
 					last, typeAlias = tOp, true
 				} else if cur.exported && (next == '{' || next == '*') {
 					last = tOp // import type { ... } / export type * from
@@ -672,7 +672,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					(k == object && (last == tStart || last == tComma || wasAsync))
 				last = tOp
 			case '|', '&':
-				last, stayType = tTypeOp, typeMode
+				last, stayType = tOp, typeMode
+				if typeMode || typeAlias || c.typeExpr || k == typeBody {
+					last = tTypeOp // union or intersection: a type follows
+				}
 				if next == ch || next == '=' {
 					l.pos++
 					last = tOp

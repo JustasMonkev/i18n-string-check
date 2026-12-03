@@ -282,6 +282,12 @@ func TestStatementBoundaries(t *testing.T) {
 		{"TS function type argument", "a.ts", `const x = f<(a: { label: "Sign in later" }) => void>(); const label = "Sign in now";`, "Sign in now"},
 		{"of as a variable", "a.js", `const of = 4; const n = of / 2; const label = "Sign in now";`, "Sign in now"},
 		{"regex after for-of", "a.js", `for (const [a] of /a/.exec(s)) {} const label = "Sign in now";`, "Sign in now"},
+		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
+		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
+		{"union type in alias", "a.ts", `type A = B | { label: "Sign in later" }; const label = "Sign in now";`, "Sign in now"},
+		{"intersection in annotation", "a.ts", `let a: B & { label: "Sign in later" } = x; const label = "Sign in now";`, "Sign in now"},
+		{"type alias after call", "a.ts", "f(() => {})\ntype A =\n  | { tag: \"Sign in later\" }\n  | { tag: \"Sign up later\" }\nconst label = \"Sign in now\"", "Sign in now"},
+		{"leading union in alias", "a.ts", "type A =\n  | { label: \"Sign in later\" }\n  | B\nconst label = \"Sign in now\"", "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
