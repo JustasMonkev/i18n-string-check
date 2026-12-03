@@ -223,6 +223,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	beforeAsync := tStart
 	exportWord, asyncAfterExport := false, false // export/default just before: a declaration follows
 	returnWord := false                          // return/yield just before: a line break ends it
+	declList := false                            // inside const/let/var: a comma starts the next declarator
+	fnBodyNext := false                          // after the function keyword: its body is the next block
+	heritageEnd := false                         // previous token closed a function body in a class heritage clause
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -234,7 +237,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	}
 	endStmt := func() {
 		cur, typeAlias, pending, last, moduleDone = c, false, block, tStmt, false
-		inInit, caseLabel, fnExpr = false, false, false
+		inInit, caseLabel, fnExpr, declList = false, false, false, false
 		clearType()
 	}
 	onNewline := func() {
@@ -295,8 +298,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		wasDot, wasRequire, wasControl, wasSpecifier, wasAsync, wasFnKw, wasDeclName, wasFnTypeParams, afterNewline := dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
-		wasExportWord, wasReturnWord := exportWord, returnWord
-		exportWord, returnWord = false, false
+		wasExportWord, wasReturnWord, wasHeritageEnd := exportWord, returnWord, heritageEnd
+		exportWord, returnWord, heritageEnd = false, false, false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -353,13 +356,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			child, childCtx := object, cur
 			// A class/interface/enum body follows its name or heritage
 			// clause, never a comma or operator inside a type argument.
-			declBody := pending != block && (last == tIdent || last == tGt || last == tCloseParen || last == tBlockKw)
+			declBody := pending != block && !fnBodyNext && (last == tIdent || last == tGt || last == tCloseParen || last == tBlockKw || wasHeritageEnd)
 			switch {
 			case declBody:
 				child = pending
 			case last == tTypeOp || k == typeBody || (k == block && typeAlias) || c.typeExpr:
 				child = typeBody
-			case last == tDecl || k == pattern && !inInit: // nested patterns, but not default values
+			case last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList: // nested and later declarator patterns, not default values
 				child = pattern
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
@@ -383,21 +386,28 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			if child == block || declBody {
 				fnExpr = false
 			}
+			if child == block {
+				fnBodyNext = false
+			}
+			heritage := child == block && pending != block
 			l.code(child, childCtx, false, '}')
-			last = tValue
+			last, heritageEnd = tValue, heritage
 			if child == block || declBody {
 				clearType()
 				if k == block {
 					if exprBody {
-						pending, arrowEnd = block, arrowBody
+						arrowEnd = arrowBody
+						if declBody {
+							pending = block
+						} // else a heritage function body: the class body is still pending
 					} else {
 						endStmt()
 					}
 				} else if k == classBody && !inInit {
 					last, pending = tStmt, block // a method ended: the next class member starts
-				} else {
-					pending = block // a function body inside an expression ends a value
-				}
+				} else if declBody {
+					pending = block // a class expression body ends a value
+				} // a function body inside an expression ends a value
 			}
 		case ch == '(' || ch == '[':
 			l.pos++
@@ -407,7 +417,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				clearType() // a call such as foo<T>(...)
 			}
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
-			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit ||
+			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)))
 			if ch == '(' {
@@ -483,7 +493,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "async":
 				asyncKw, beforeAsync, asyncAfterExport = !prev.endsExpr(), prev, wasExportWord
 			case "function":
-				fnKw, declName = true, true
+				fnKw, declName, fnBodyNext = true, true, true
 				p, decl := prev, wasExportWord
 				if wasAsync {
 					p, decl = beforeAsync, asyncAfterExport // return async function () {}
@@ -511,7 +521,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "await":
 				last, control = tOp, wasControl && next == '(' // for await (...)
 			case "const", "let", "var":
-				last = tDecl
+				last, declList = tDecl, declList || k == block
 			case "debugger", "break", "continue":
 				if k == block {
 					last = tStmt // a regex may start the next statement
@@ -552,7 +562,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "class":
 				if next == '{' || isIdentStart(next) {
 					last, pending = tBlockKw, classBody
-					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !wasExportWord
+					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !wasExportWord &&
+						!(afterNewline && wasReturnWord)
 				}
 			case "interface", "enum":
 				if isIdentStart(next) {
