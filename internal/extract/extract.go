@@ -930,9 +930,13 @@ func wordBefore(src []byte, i int) []byte {
 // controlHeaderEnd reports whether the ')' at i closes an if, while, for or
 // with header, searching back for its '(' within a bounded window.
 func controlHeaderEnd(src []byte, i int) bool {
-	depth := 0
-	for j := i; j >= max(0, i-1024); j-- {
+	depth, lo := 0, max(0, i-1024)
+	for j := i; j >= lo; j-- {
 		switch src[j] {
+		case '"', '\'', '`': // skip back over a quoted string on the same line
+			q := src[j]
+			for j--; j >= lo && (src[j] != q || j > 0 && src[j-1] == '\\') && (q == '`' || src[j] != '\n'); j-- {
+			}
 		case ')':
 			depth++
 		case '(':
@@ -1512,8 +1516,9 @@ func (l *lexer) jsxElement(c ctx) bool {
 		j = skipTrivia(src, j)
 		v := skipTrivia(src, j+1)
 		if v < len(src) && src[v] == '{' && byteAt(src, j) == '=' { // <const T = {a: string},> vs <const T={x}>
-			if e := skipTrivia(src, skipBalanced(src[:min(v+512, len(src))], v, '{', '}', 0)); byteAt(src, e) == ',' {
-				return false
+			e := skipTrivia(src, skipBalanced(src[:min(v+512, len(src))], v, '{', '}', 0))
+			if p := skipTrivia(src, e+1); byteAt(src, e) == ',' || byteAt(src, e) == '>' && byteAt(src, p) == '(' && arrowAfterParen(src, p) {
+				return false // a list continues, or the list ends before arrow parameters: <const T = {}>(x) =>
 			}
 		}
 		if v := byteAt(src, v); byteAt(src, j) == ',' || hasWord(src, j, "extends") ||
