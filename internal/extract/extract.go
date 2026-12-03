@@ -282,8 +282,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos += n
 			continue
 		}
-		if ch == '/' && l.peek(1) == '/' {
-			l.pos = lineEnd(src, l.pos) // the line break itself may end a statement
+		if ch == '/' && l.peek(1) == '/' || ch == '<' && !l.ts && l.peek(1) == '!' && l.peek(2) == '-' && l.peek(3) == '-' {
+			l.pos = lineEnd(src, l.pos) // a // or legacy <!-- comment; the line break itself may end a statement
 			continue
 		}
 		if ch == '/' && l.peek(1) == '*' {
@@ -552,7 +552,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tStmt // a regex may start the next statement
 				}
 			case "as", "satisfies":
-				if (prev.endsExpr() || prev == tGt) && !afterNewline && !wasFnKw {
+				if (prev.endsExpr() || prev == tGt) && !afterNewline && !wasFnKw && !(k == classBody && !inInit) &&
+					!(k == object && next == '(') { // not a method name: static as() {}, { get as() {} }
 					last, typeMode = tTypeOp, true
 				} // otherwise a plain identifier, as in as(x) or function as() {}
 			case "else", "try", "finally", "do":
@@ -926,16 +927,31 @@ func regexCanStart(src []byte, i int) bool {
 	if i >= 2 && (src[i-1] == '+' || src[i-1] == '-') && src[i-2] == src[i-1] {
 		return false // a++ / b: postfix update, then division
 	}
-	if i == 0 || strings.IndexByte("(,=:[!&|?{};+-*%^~<>", src[i-1]) >= 0 {
+	if src[i-1] == '!' { // prefix !/re/ vs postfix non-null n! / 2
+		k := i - 1
+		for k > 0 && src[k-1] <= ' ' {
+			k--
+		}
+		if k > 0 && (src[k-1] == ')' || src[k-1] == ']' || isIdentPart(src[k-1]) && !exprKeyword(wordBefore(src, k))) {
+			return false
+		}
+		return true
+	}
+	if i == 0 || strings.IndexByte("(,=:[&|?{};+-*%^~<>", src[i-1]) >= 0 {
 		return true // after an operator (including => and relational/shift), an opening bracket or a block
 	}
 	j := i
 	for j > 0 && isIdentPart(src[j-1]) {
 		j--
 	}
-	switch string(src[j:i]) {
+	return exprKeyword(src[j:i]) // after a keyword that expects an expression
+}
+
+// exprKeyword reports whether word is a keyword followed by an expression.
+func exprKeyword(word []byte) bool {
+	switch string(word) {
 	case "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await", "instanceof":
-		return true // after a keyword that expects an expression
+		return true
 	}
 	return false
 }
