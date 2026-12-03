@@ -345,10 +345,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
 			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos) ||
-			k == classBody && !inInit && l.ts && (last == tValue || wasBracketEnd)): // "name"<T>() or [key]<T>() method
+			k == classBody && !inInit && l.ts && (last == tValue || wasBracketEnd) || // "name"<T>() or [key]<T>() method
+			k == object && l.ts && (last == tValue || wasBracketEnd) && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
-				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || k == classBody && !inInit {
+				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || k == classBody && !inInit ||
+					k == object && (last == tValue || wasBracketEnd) {
 					angle = angleParams
 				} else {
 					angle = angleExpr
@@ -487,6 +489,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tTypeOp
 				case isTypeOpKeyword(word):
 					last = tTypeOp // a type follows, as in (x): x is { ... }
+				case (string(word) == "as" || string(word) == "satisfies") && (prev.endsExpr() || prev == tGt) && !afterNewline:
+					last = tTypeOp // chained assertion: x as unknown as { ... }
 				}
 			}
 			if wasDot || typeMode {
@@ -833,8 +837,17 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 	if nesting > 2000 {
 		return len(src)
 	}
+	afterCtrl := false // just past an if/while/for/with header: a '/' starts a regex
 	for depth := 0; i < len(src); {
-		switch ch := src[i]; {
+		ch, wasCtrl := src[i], afterCtrl
+		afterCtrl = false
+		switch {
+		case ch <= ' ':
+			afterCtrl = wasCtrl
+			i++
+		case ch == '(' && depth > 0 && open != '<' && isControlWord(wordBefore(src, i)):
+			i = skipBalanced(src, i, '(', ')', nesting+1)
+			afterCtrl = true
 		case ch == open:
 			depth++
 			i++
@@ -851,7 +864,8 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 			i = skipTemplateBytes(src, i, nesting+1)
 		case ch == '/' && (byteAt(src, i+1) == '/' || byteAt(src, i+1) == '*'):
 			i = skipTrivia(src, i)
-		case ch == '/' && open != '<' && regexCanStart(src, i):
+			afterCtrl = wasCtrl
+		case ch == '/' && open != '<' && (wasCtrl || regexCanStart(src, i)):
 			i = skipRegexBytes(src, i)
 		default:
 			i++
@@ -917,9 +931,6 @@ func regexCanStart(src []byte, i int) bool {
 	for j > 0 && isIdentPart(src[j-1]) {
 		j--
 	}
-	if src[i-1] == ')' {
-		return controlHeaderEnd(src, i-1) // if (x) /re/ is a regex, (a) / b is division
-	}
 	switch string(src[j:i]) {
 	case "return", "typeof", "case", "do", "else", "in", "of", "new", "delete", "void", "throw", "yield", "await", "instanceof":
 		return true // after a keyword that expects an expression
@@ -968,40 +979,12 @@ func wordBefore(src []byte, i int) []byte {
 	return src[j:i]
 }
 
-// controlHeaderEnd reports whether the ')' at i closes an if, while, for or
-// with header, searching back for its '(' within a bounded window.
-func controlHeaderEnd(src []byte, i int) bool {
-	depth, lo := 0, max(0, i-1024)
-	for j := i; j >= lo; j-- {
-		switch src[j] {
-		case '/': // skip back over a block comment
-			if j > lo && src[j-1] == '*' {
-				if open := bytes.LastIndex(src[lo:j-1], []byte("/*")); open >= 0 {
-					j = lo + open
-				}
-			}
-		case '"', '\'', '`': // skip back over a quoted string on the same line
-			q := src[j]
-			for j--; j >= lo && (src[j] != q || j > 0 && src[j-1] == '\\') && (q == '`' || src[j] != '\n'); j-- {
-			}
-		case ')':
-			depth++
-		case '(':
-			if depth--; depth == 0 {
-				for j > 0 && src[j-1] <= ' ' {
-					j--
-				}
-				w := j
-				for w > 0 && isIdentPart(src[w-1]) {
-					w--
-				}
-				switch string(src[w:j]) {
-				case "if", "while", "for", "with":
-					return true
-				}
-				return false
-			}
-		}
+// isControlWord reports whether word is a keyword followed by a parenthesized
+// statement header.
+func isControlWord(word []byte) bool {
+	switch string(word) {
+	case "if", "while", "for", "with":
+		return true
 	}
 	return false
 }
