@@ -321,7 +321,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		case ch == '`':
 			l.template(cur, typeMode || typeAlias || c.typeExpr || k == typeBody)
 			last = tValue
-		case ch == '/' && !last.endsExpr():
+		case ch == '/' && !last.endsExpr() && last != tGt: // after foo<T>, / divides
 			l.regex()
 			last = tValue
 		case ch == '<' && l.peek(1) == '<' && last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr:
@@ -497,7 +497,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "require":
 				require = true
 			case "async":
-				asyncKw, beforeAsync, asyncAfterExport = !prev.endsExpr(), prev, wasExportWord
+				// async after export, or on the line after return: a declaration follows.
+				asyncKw, beforeAsync, asyncAfterExport = !prev.endsExpr(), prev, wasExportWord || afterNewline && wasReturnWord
 			case "function":
 				fnKw, declName, fnBodyNext = true, true, true
 				p, decl := prev, wasExportWord

@@ -333,6 +333,8 @@ func TestStatementBoundaries(t *testing.T) {
 		{"TS template literal type argument", "a.ts", "const x = f<`Sign in later`>(); const label = \"Sign in now\";", "Sign in now"},
 		{"nested class superclasses keep export filter", "a.js", `export class A extends class extends class {} {} { x = "Sign in later"; } const label = "Sign in now";`, "Sign in now"},
 		{"optional generic require call", "a.ts", `const dep = require?.<unknown>("Sign in later"); const label = "Sign in now";`, "Sign in now"},
+		{"async function declaration after return line break", "a.js", "function f(){ return\nasync function g(){}\n/}/.test(value); } const label = \"Sign in now\";", "Sign in now"},
+		{"division after instantiation expression", "a.ts", `const n = foo<string> / 2; const label = "Sign in now";`, "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
