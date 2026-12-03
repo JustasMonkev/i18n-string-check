@@ -226,6 +226,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	declList := false                            // inside const/let/var: a comma starts the next declarator
 	fnBodyNext := false                          // after the function keyword: its body is the next block
 	heritageEnd := false                         // previous token closed a function body in a class heritage clause
+	innerClass := false                          // a class expression inside another class's heritage clause
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -336,7 +337,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
-			((src[l.pos-1] > ' ' && l.peek(1) != '(') || spacedTypeArgs(src, l.pos)) ||
+			((src[l.pos-1] > ' ' && l.peek(1) != '(' && l.peek(1) != '`') || spacedTypeArgs(src, l.pos)) ||
 			(last == tCloseParen || last == tValue && prevByte(src, l.pos) == ']') && l.ts && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
@@ -397,7 +398,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				if k == block {
 					if exprBody {
 						arrowEnd = arrowBody
-						if declBody {
+						if declBody && innerClass {
+							innerClass, heritageEnd = false, true // the outer class body is next
+						} else if declBody {
 							pending = block
 						} // else a heritage function body: the class body is still pending
 					} else {
@@ -405,6 +408,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					}
 				} else if k == classBody && !inInit {
 					last, pending = tStmt, block // a method ended: the next class member starts
+				} else if declBody && innerClass {
+					innerClass, heritageEnd = false, true // the outer class body is next
 				} else if declBody {
 					pending = block // a class expression body ends a value
 				} // a function body inside an expression ends a value
@@ -419,7 +424,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
-				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)))
+				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
+				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -561,6 +567,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			case "class":
 				if next == '{' || isIdentStart(next) {
+					innerClass = innerClass || pending == classBody
 					last, pending = tBlockKw, classBody
 					fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !wasExportWord &&
 						!(afterNewline && wasReturnWord)
@@ -828,13 +835,13 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 	return len(src)
 }
 
-// assignedAfter reports whether the braces at i are followed by '=' or 'of',
+// assignedAfter reports whether the braces or brackets at i are followed by '=' or 'of',
 // making them a destructuring assignment target, as in ({ a } = obj). The
 // scan is bounded so the whole lexer stays linear.
 func assignedAfter(src []byte, i int) bool {
 	s := src[:min(i+1024, len(src))]
-	end := skipBalanced(s, i, '{', '}', 0)
-	if s[end-1] != '}' {
+	end := skipBalanced(s, i, src[i], src[i]+2, 0) // { } or [ ]
+	if s[end-1] != src[i]+2 {
 		return false
 	}
 	j := skipTrivia(src, end)
