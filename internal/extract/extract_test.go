@@ -480,6 +480,7 @@ func TestDecoratorArgsBalancing(t *testing.T) {
 		{"regex with open paren", `@annotate(/[(]/, "Sign in now") export class A {}`, ""},
 		{"regex with escaped paren", `@annotate(/\)/, "Sign in now") export class A {}`, ""},
 		{"division stays division", `@annotate(a / 2, "Sign in now") export class A {}`, ""},
+		{"regex after arrow", "@annotate(() => /[(]/.test(x), \"Sign in now\") export class A {}", ""},
 		{"non-exported class still emits", `@annotate("(", "Sign in now") class A {}`, "Sign in now"},
 		{"exported class method still emits", `@annotate("(", "Filtered out") export class A { m() { return "Sign in now"; } }`, "Sign in now"},
 		{"statement after exported class still emits", `@annotate("(", "Filtered out") export class A {} const label = "Sign in now";`, "Sign in now"},
@@ -826,7 +827,9 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"array assignment pattern statement", "a.js", `let value; [{"Sign in now": value}] = xs;`, "Sign in now"},
 		{"catch binding pattern", "a.js", `try {} catch ({"Sign in now": message}) {}`, "Sign in now"},
 		{"catch array binding pattern", "a.js", `try {} catch ([{"Sign in now": message}]) {}`, "Sign in now"},
+		{"for-in assignment pattern", "a.js", `let value; for ({"Sign in now": value} in obj) {}`, "Sign in now"},
 		// Object literals stay filtered as keys.
+		{"object in expression in parens", "a.js", `x = ({ "Sign in later": 1 } in y); const label = "Sign in now";`, "Sign in now"},
 		{"array literal statement", "a.js", `[{ "Sign in later": 1 }].forEach(f); const label = "Sign in now";`, "Sign in now"},
 		{"later declarator object value", "a.js", `const a = 1, b = { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},
 		{"comma in expression statement", "a.js", `f(), { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},

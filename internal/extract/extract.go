@@ -94,7 +94,7 @@ type ctx struct {
 	typed    bool // inside a TypeScript type member or enum assignment
 	typeExpr bool // inside parentheses or brackets of a type: braces are type literals
 	attr     attr
-	params   uint8 // parens only: 1 function parameters, 2 maybe arrow parameters
+	params   uint8 // parens only: 1 function parameters, 2 maybe arrow parameters, 3 statement header
 	binding  bool  // brackets only: an array binding pattern
 	parenAt  int   // parens only: index of the '('
 }
@@ -369,7 +369,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
-				k == paren && last == tStart && assignedAfter(src, l.pos-1):
+				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -426,11 +426,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && k == block && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
-				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1))
+				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
-				if wasFnKw || wasDeclName || wasCatch {
+				if wasControl {
+					childCtx.params = 3 // a statement header such as for (...)
+				} else if wasFnKw || wasDeclName || wasCatch {
 					childCtx.params = 1 // function parameters or a catch binding
 				} else if !last.endsExpr() || wasAsync {
 					childCtx.params = 2
@@ -847,9 +849,10 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 }
 
 // assignedAfter reports whether the braces or brackets at i are followed by '=' or 'of',
-// making them a destructuring assignment target, as in ({ a } = obj). The
+// making them a destructuring assignment target, as in ({ a } = obj); in a
+// for header (forHead) 'in' counts too. The
 // scan is bounded so the whole lexer stays linear.
-func assignedAfter(src []byte, i int) bool {
+func assignedAfter(src []byte, i int, forHead bool) bool {
 	s := src[:min(i+1024, len(src))]
 	end := skipBalanced(s, i, src[i], src[i]+2, 0) // { } or [ ]
 	if s[end-1] != src[i]+2 {
@@ -859,7 +862,7 @@ func assignedAfter(src []byte, i int) bool {
 	if byteAt(src, j) == '=' {
 		return byteAt(src, j+1) != '=' && byteAt(src, j+1) != '>'
 	}
-	return hasWord(src, j, "of")
+	return hasWord(src, j, "of") || forHead && hasWord(src, j, "in")
 }
 
 // regexCanStart reports whether a '/' at i starts a regex literal, judged by
@@ -868,7 +871,8 @@ func regexCanStart(src []byte, i int) bool {
 	for i > 0 && src[i-1] <= ' ' {
 		i--
 	}
-	return i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0
+	return i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0 ||
+		src[i-1] == '>' && i >= 2 && src[i-2] == '=' // after an arrow =>
 }
 
 // skipRegexBytes skips a regex literal starting at src[i] == '/'. An
