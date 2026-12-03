@@ -319,6 +319,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		case ch == '/' && !last.endsExpr():
 			l.regex()
 			last = tValue
+		case ch == '<' && l.peek(1) == '<' && last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr:
+			l.pos += 2 // left shift: never type arguments
+			if byteAt(src, l.pos) == '=' {
+				l.pos++
+			}
+			last = tOp
 		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
 			last = tValue
 		case ch == '<' && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
@@ -326,7 +332,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
-			((src[l.pos-1] > ' ' && l.peek(1) != '(') || spacedTypeArgs(src, l.pos))):
+			((src[l.pos-1] > ' ' && l.peek(1) != '(') || spacedTypeArgs(src, l.pos)) ||
+			(last == tCloseParen || last == tValue && prevByte(src, l.pos) == ']') && l.ts && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
 				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
@@ -791,11 +798,53 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 			i = skipTemplateBytes(src, i, nesting+1)
 		case ch == '/' && (byteAt(src, i+1) == '/' || byteAt(src, i+1) == '*'):
 			i = skipTrivia(src, i)
+		case ch == '/' && open != '<' && regexCanStart(src, i):
+			i = skipRegexBytes(src, i)
 		default:
 			i++
 		}
 	}
 	return len(src)
+}
+
+// prevByte returns the last non-whitespace byte before i, or 0.
+func prevByte(src []byte, i int) byte {
+	for i > 0 && src[i-1] <= ' ' {
+		i--
+	}
+	return byteAt(src, i-1)
+}
+
+// regexCanStart reports whether a '/' at i starts a regex literal, judged by
+// the previous significant byte (an operator or opening bracket).
+func regexCanStart(src []byte, i int) bool {
+	for i > 0 && src[i-1] <= ' ' {
+		i--
+	}
+	return i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0
+}
+
+// skipRegexBytes skips a regex literal starting at src[i] == '/'. An
+// unterminated one (a line break first) is treated as a lone '/'.
+func skipRegexBytes(src []byte, i int) int {
+	inClass := false
+	for j := i + 1; j < len(src); j++ {
+		switch src[j] {
+		case '\\':
+			j++
+		case '\n', '\r':
+			return i + 1
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '/':
+			if !inClass {
+				return j + 1
+			}
+		}
+	}
+	return i + 1
 }
 
 // skipQuotedBytes scans past a string literal starting at src[i]. It returns
