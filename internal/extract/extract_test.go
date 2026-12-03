@@ -382,6 +382,9 @@ func TestStatementBoundaries(t *testing.T) {
 		{"static method named as", "a.ts", `class C { static as(x = {label: "Sign in now"}) { return x; } }`, "Sign in now"},
 		{"getter named satisfies in object", "a.ts", `const o = { get satisfies() { return {label: "Sign in now"}.label; } };`, "Sign in now"},
 		{"as assertion in class field", "a.ts", `class C { x = y as { label: "Sign in later" }; } const label = "Sign in now";`, "Sign in now"},
+		{"html close comment at file start", "a.js", "--> don't scan this comment\nconst label = \"Sign in now\";", "Sign in now"},
+		{"html close comment after line break", "a.js", "const a = 1;\n  --> don't scan this\nconst label = \"Sign in now\";", "Sign in now"},
+		{"decrement then greater-than stays code", "a.js", "let x = 2; while (x-->0) {} const label = \"Sign in now\";", "Sign in now"},
 		{"html comment in script", "a.js", "<!-- don't scan this comment\nconst label = \"Sign in now\";", "Sign in now"},
 		{"generic async object method named as", "a.ts", `const o = { async as<T>(x = {label: "Sign in now"}) { return x; } };`, "Sign in now"},
 		{"escaped interface name", "a.ts", `interface \u{49} { label: "Sign in later" } const label = "Sign in now";`, "Sign in now"},
@@ -955,6 +958,8 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"quoted method parameter pattern", "a.ts", `class C { "foo"({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
 		{"computed method parameter pattern", "a.ts", `class C { ["foo"]({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
 		{"quoted object method parameter pattern", "a.ts", `const o = { "foo"({"Sign in now": x}) {} };`, "Sign in now"},
+		{"object setter parameter pattern", "a.js", `const o = { set value({"Sign in now": label}) {} };`, "Sign in now"},
+		{"object getter then method", "a.js", `const o = { get value() { return 1; }, m({"Sign in now": label}) {} };`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
 		{"generic call object argument", "a.ts", `f<T>({"Sign in later": 1}); const label = "Sign in now";`, "Sign in now"},

@@ -287,8 +287,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos += n
 			continue
 		}
-		if ch == '/' && l.peek(1) == '/' || ch == '<' && !l.ts && l.peek(1) == '!' && l.peek(2) == '-' && l.peek(3) == '-' {
-			l.pos = lineEnd(src, l.pos) // a // or legacy <!-- comment; the line break itself may end a statement
+		if ch == '/' && l.peek(1) == '/' || ch == '<' && !l.ts && l.peek(1) == '!' && l.peek(2) == '-' && l.peek(3) == '-' ||
+			ch == '-' && !l.ts && l.peek(1) == '-' && l.peek(2) == '>' && (lineBreak || prevSig(src, l.pos) == 0) {
+			l.pos = lineEnd(src, l.pos) // a // or legacy <!-- / line-leading --> comment; the line break itself may end a statement
 			continue
 		}
 		if ch == '/' && l.peek(1) == '*' {
@@ -517,7 +518,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			}
 			declName = wasFnKw ||
 				(k == classBody && (prev == tStart || prev == tStmt || prev == tIdent || (afterNewline && (prev.endsExpr() || prev == tGt)))) ||
-				(k == object && (prev == tStart || prev == tComma || wasAsync))
+				(k == object && (prev == tStart || prev == tComma || wasAsync || prev == tIdent && isMethodModifier(wordBefore(src, start))))
 			if declName && (k == classBody || k == object) && (next == '(' || next == '<') {
 				break // a method named like a keyword: delete<T>() {}, new() {}
 			}
