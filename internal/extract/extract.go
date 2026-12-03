@@ -241,19 +241,17 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 
 	for l.pos < len(src) {
 		ch := src[l.pos]
-		if ch == '\n' {
+		if n := lineTerm(src, l.pos); n > 0 {
 			onNewline()
+			l.pos += n
+			continue
 		}
 		if ch <= ' ' {
 			l.pos++
 			continue
 		}
 		if ch == '/' && l.peek(1) == '/' {
-			if end := bytes.IndexByte(src[l.pos:], '\n'); end >= 0 {
-				l.pos += end // the newline itself may end a statement
-			} else {
-				l.pos = len(src)
-			}
+			l.pos = lineEnd(src, l.pos) // the line break itself may end a statement
 			continue
 		}
 		if ch == '/' && l.peek(1) == '*' {
@@ -263,7 +261,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				l.pos = len(src)
 				return 0
 			}
-			hasNewline := bytes.IndexByte(src[l.pos+2:l.pos+2+end], '\n') >= 0
+			hasNewline := lineEnd(src[:l.pos+2+end], l.pos+2) < l.pos+2+end
 			l.pos += end + 4
 			if hasNewline {
 				onNewline()
@@ -284,7 +282,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			skip := cur.exported || cur.typed || cur.attr == hiddenAttr ||
 				(k == object && (last == tStart || last == tComma) && next == ':') ||
 				(requireArgs && (last == tStart || last == tComma) && (next == ',' || next == ')')) ||
-				(k == enumBody && (last == tAssign || (next == '=' && !isAssignOrArrow(src, l.skipTrivia()))))
+				(k == enumBody && (inInit || (next == '=' && !isAssignOrArrow(src, l.skipTrivia()))))
 			if !skip {
 				l.emit(start, unquoteJS(string(src[start+1:l.pos-1]), ch), false)
 			}
@@ -440,6 +438,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				last = tOp
 			case "const", "let", "var":
 				last = tDecl
+			case "debugger", "break", "continue":
+				if k == block {
+					last = tStmt // a regex may start the next statement
+				}
 			case "as", "satisfies":
 				last, typeMode = tTypeOp, true
 			case "else", "try", "finally", "do":
@@ -503,6 +505,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			switch ch {
 			case ',':
 				last = tComma
+				if k == enumBody {
+					inInit = false // next enum member
+				}
 				if angles > 0 {
 					if angles < 64 {
 						extendsMask &^= 1 << angles
@@ -548,8 +553,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						}
 						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
 					} else {
-						if k == block && !typeAlias {
-							inInit = true
+						if (k == block && !typeAlias) || k == enumBody {
+							inInit = true // enumBody: the whole initializer only computes a value
 						}
 						last = tAssign
 					}
@@ -1013,6 +1018,33 @@ func isAssignOrArrow(src []byte, i int) bool {
 	return next == '=' || next == '>'
 }
 
+// lineTerm returns the length of the JavaScript line terminator at i (LF,
+// CR, CRLF, U+2028 or U+2029), or 0 if there is none.
+func lineTerm(src []byte, i int) int {
+	switch byteAt(src, i) {
+	case '\n':
+		return 1
+	case '\r':
+		if byteAt(src, i+1) == '\n' {
+			return 2
+		}
+		return 1
+	case 0xE2:
+		if b := byteAt(src, i+2); byteAt(src, i+1) == 0x80 && (b == 0xA8 || b == 0xA9) {
+			return 3
+		}
+	}
+	return 0
+}
+
+// lineEnd returns the index of the first line terminator at or after i.
+func lineEnd(src []byte, i int) int {
+	for i < len(src) && lineTerm(src, i) == 0 {
+		i++
+	}
+	return i
+}
+
 // continuesLine reports whether the token at i continues the previous line's
 // expression, so no semicolon is inserted before it.
 func continuesLine(src []byte, i int) bool {
@@ -1036,10 +1068,10 @@ func skipTrivia(src []byte, i int) int {
 		switch {
 		case src[i] <= ' ':
 			i++
+		case lineTerm(src, i) == 3:
+			i += 3
 		case src[i] == '/' && byteAt(src, i+1) == '/':
-			for i < len(src) && src[i] != '\n' {
-				i++
-			}
+			i = lineEnd(src, i)
 		case src[i] == '/' && byteAt(src, i+1) == '*':
 			end := bytes.Index(src[i+2:], []byte("*/"))
 			if end < 0 {
@@ -1086,7 +1118,7 @@ func (l *lexer) regex() {
 		switch l.src[l.pos] {
 		case '\\':
 			l.pos++
-		case '\n':
+		case '\n', '\r':
 			l.fail("unterminated regex")
 			return
 		case '[':

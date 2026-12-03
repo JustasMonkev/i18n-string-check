@@ -257,6 +257,9 @@ func TestStatementBoundaries(t *testing.T) {
 		{"bracket after export from", "a.js", "export { a } from './a'\n['Sign in now'].forEach(render)", "Sign in now"},
 		{"multi-line import", "a.ts", "import {\n  a,\n} from './Sign in later'\nconst label = 'Sign in now'", "Sign in now"},
 		{"import attributes on next line", "a.ts", "import data from './Sign in later.json'\n  with { type: 'json' }\nconst label = 'Sign in now'", "Sign in now"},
+		{"regex after debugger", "a.js", "debugger\n/}/.test(value); const label = \"Sign in now\";", "Sign in now"},
+		{"regex after break", "a.js", "for (;;) { break\n/}/.test(value) }\nconst label = \"Sign in now\";", "Sign in now"},
+		{"regex after continue", "a.js", "for (;;) { continue\n/}/.test(value) }\nconst label = \"Sign in now\";", "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)
@@ -653,6 +656,34 @@ func TestTypedArrowAndConditionalTypeRules(t *testing.T) {
 			} else {
 				requireOneLiteral(t, literals, tc.want)
 			}
+		})
+	}
+}
+
+func TestLineTerminators(t *testing.T) {
+	for _, tc := range []struct{ name, source string }{
+		{"CR ends line comment", "// init\rconst label = \"Sign in now\";"},
+		{"CRLF ends line comment", "// init\r\nconst label = \"Sign in now\";"},
+		{"U+2028 ends line comment", "// init\u2028const label = \"Sign in now\";"},
+		{"U+2029 ends line comment", "// init\u2029const label = \"Sign in now\";"},
+		{"CR ends import statement", "import a from './Sign in later'\r['Sign in now'].map(f)"},
+		{"CR in block comment ends import", "import a from './Sign in later' /*\r*/ ['Sign in now'].map(f)"},
+		{"U+2028 ends import statement", "import a from './Sign in later'\u2028['Sign in now'].map(f)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.ts", tc.source, 8), "Sign in now")
+		})
+	}
+}
+
+func TestEnumInitializerFiltered(t *testing.T) {
+	for _, tc := range []struct{ name, source string }{
+		{"string after operator", `enum E { A = 1 + "Sign in later".length }`},
+		{"string in second member", `enum E { A = 1, B = 2 + "Sign in later".length, C }`},
+		{"string member value", `enum E { A = "Sign in later" }`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireOneLiteral(t, extractSource(t, "a.ts", tc.source+"\nconst label = \"Sign in now\";", 8), "Sign in now")
 		})
 	}
 }
