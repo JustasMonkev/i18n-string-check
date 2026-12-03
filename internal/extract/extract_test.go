@@ -489,6 +489,9 @@ func TestExportFilterAfterFunctionExpressionBody(t *testing.T) {
 		{"instanceof on next line", "const obj = {}; export const result = obj\n instanceof Object ? \"Sign in now\" : \"other\";", ""},
 		{"uninitialized export before array line", "export let value: unknown\n[\"Sign in now\"].forEach(render);", "Sign in now"},
 		{"uninitialized export before paren line", "export let value: unknown\n(\"Sign in now\");", "Sign in now"},
+		{"bare export before array line", "export let value\n[\"Sign in now\"].forEach(console.log);", "Sign in now"},
+		{"second bare declarator before paren line", "export let a = 1, value\n(\"Sign in now\");", "Sign in now"},
+		{"bare declarator then initializer on next line", "export let value\n  = \"Sign in now\";", ""},
 		{"in on next line", "export const result = \"a\"\n in obj ? \"Sign in now\" : \"other\";", ""},
 		{"function expression followed by sibling", `export const first = function() {}, label = "Sign in now";`, ""},
 		{"class expression followed by sibling", `export const first = class {}, label = "Sign in now";`, ""},
@@ -917,6 +920,15 @@ func TestLongAssignmentPattern(t *testing.T) {
 	}
 	src := `let value; ({"Sign in now": value` + b.String() + `} = obj);`
 	requireOneLiteral(t, extractSource(t, "a.js", src, 8), "Sign in now")
+}
+
+func TestLongQuotedMethodParameters(t *testing.T) {
+	var b strings.Builder
+	for i := range 180 {
+		fmt.Fprintf(&b, ", p%d=0", i)
+	}
+	src := `class C { "foo"({"Sign in now": label}` + b.String() + `) {} }`
+	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
 }
 
 func TestTemplateLiteralTypesSkipped(t *testing.T) {

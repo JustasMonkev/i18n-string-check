@@ -158,6 +158,7 @@ type lexer struct {
 	arrowAt                int // cached arrowAfterParen: paren index + 1 and result
 	arrowVal               bool
 	assignAt, assignEnd    int // cached assignedAfter scan: bracket index + 1 and its end
+	parenAt, parenEnd      int // cached parenClose scan: '(' index + 1 and its end
 	ignore                 []bool
 }
 
@@ -232,6 +233,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	heritageEnd := false                         // previous token closed a function body in a class heritage clause
 	innerClass := 0                              // class expressions open inside other classes' heritage clauses
 	bracketEnd, catchKw := false, false          // previous token: a closing ] / the catch keyword
+	bindingName := false                         // previous token: a declarator name with no initializer yet
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -259,6 +261,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			(!continuesLine(src, l.skipTrivia()) ||
 				// A line break ends a type before ( or [: let x: T\n[1].forEach(f)
 				typeMode && angles == 0 && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
+				// A bare declarator name continues only with = , : or !: let x\n[1].forEach(f)
+				bindingName && strings.IndexByte("=,:!", byteAt(src, l.skipTrivia())) < 0 ||
 				moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
 				// After an arrow function's body only , or : continues the
 				// expression, so anything else on the next line starts a new statement.
@@ -311,7 +315,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
 		wasExportWord, wasReturnWord, wasHeritageEnd, wasBracketEnd, wasCatch := exportWord, returnWord, heritageEnd, bracketEnd, catchKw
-		exportWord, returnWord, heritageEnd, bracketEnd, catchKw = false, false, false, false, false
+		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName = false, false, false, false, false, false
 		// After a complete annotation or assertion type, '<' is a comparison
 		// unless a valid type-argument list follows: x as number < y.
 		assertEnd := typeMode && angles == 0 && !typeAlias && !c.typeExpr && k != typeBody && last.endsExpr()
@@ -462,7 +466,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				if wasControl {
 					childCtx.params = 3 // a statement header such as for (...)
 				} else if wasFnKw || wasDeclName || wasCatch ||
-					(k == classBody && !inInit || k == object) && (last == tValue || wasBracketEnd) && bodyAfterParen(src, l.pos-1) {
+					(k == classBody && !inInit || k == object) && (last == tValue || wasBracketEnd) && l.bodyAfterParen(l.pos-1) {
 					childCtx.params = 1 // function parameters, a catch binding, or a "quoted"/[computed] method's parameters
 				} else if !last.endsExpr() || wasAsync {
 					childCtx.params = 2
@@ -497,6 +501,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos = identEnd(src, l.pos)
 			prev := last
 			last = tIdent
+			bindingName = k == block && !typeMode && !wasDot && (prev == tDecl || prev == tComma && declList)
 			if typeMode && !wasDot {
 				word := src[start:l.pos]
 				switch {
@@ -1543,11 +1548,9 @@ func (l *lexer) arrowAfterParen(i int) bool {
 		return l.arrowVal
 	}
 	src := l.src
-	s := src[:min(i+1024+l.typeArgBudget, len(src))]
-	end := skipBalanced(s, i, '(', ')', 0)
-	l.typeArgBudget -= max(0, end-i-1024)
+	end := l.parenClose(i)
 	ok := false
-	if s[end-1] == ')' {
+	if end > 0 {
 		j := skipTrivia(src, end)
 		switch byteAt(src, j) {
 		case '=':
@@ -1615,12 +1618,28 @@ func signatureEnd(src []byte, i int) (int, bool) {
 	return 0, false
 }
 
+// parenClose returns the index after the ')' matching the '(' at i, or -1 if
+// it is not closed within 1024 bytes plus the per-file budget. The last scan
+// is cached, so repeated lookahead from one parenthesis stays linear.
+func (l *lexer) parenClose(i int) int {
+	if l.parenAt != i+1 {
+		s := l.src[:min(i+1024+l.typeArgBudget, len(l.src))]
+		end := skipBalanced(s, i, '(', ')', 0)
+		l.typeArgBudget -= max(0, end-i-1024)
+		if s[end-1] != ')' {
+			end = -1
+		}
+		l.parenAt, l.parenEnd = i+1, end
+	}
+	return l.parenEnd
+}
+
 // bodyAfterParen reports whether the parenthesized list at i is followed by a
 // function body, optionally after a return type: (...) { or (...): T {.
-func bodyAfterParen(src []byte, i int) bool {
-	s := src[:min(i+1024, len(src))]
-	end := skipBalanced(s, i, '(', ')', 0)
-	if s[end-1] != ')' {
+func (l *lexer) bodyAfterParen(i int) bool {
+	src := l.src
+	end := l.parenClose(i)
+	if end < 0 {
 		return false
 	}
 	j := skipTrivia(src, end)
