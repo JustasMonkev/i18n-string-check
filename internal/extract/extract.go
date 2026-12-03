@@ -933,6 +933,12 @@ func controlHeaderEnd(src []byte, i int) bool {
 	depth, lo := 0, max(0, i-1024)
 	for j := i; j >= lo; j-- {
 		switch src[j] {
+		case '/': // skip back over a block comment
+			if j > lo && src[j-1] == '*' {
+				if open := bytes.LastIndex(src[lo:j-1], []byte("/*")); open >= 0 {
+					j = lo + open
+				}
+			}
 		case '"', '\'', '`': // skip back over a quoted string on the same line
 			q := src[j]
 			for j--; j >= lo && (src[j] != q || j > 0 && src[j-1] == '\\') && (q == '`' || src[j] != '\n'); j-- {
@@ -1513,24 +1519,11 @@ func (l *lexer) jsxElement(c ctx) bool {
 		for j < len(src) && isIdentPart(src[j]) {
 			j++
 		}
-		j = skipTrivia(src, j)
-		v := skipTrivia(src, j+1)
-		if v < len(src) && strings.IndexByte("{<\"'", src[v]) >= 0 && byteAt(src, j) == '=' { // <const T = {a: string},> vs <const T={x}>
-			var e int
-			switch b := src[v]; b {
-			case '"', '\'':
-				e, _ = skipQuotedBytes(src, v)
-			default:
-				e = skipBalanced(src[:min(v+512, len(src))], v, b, b+2, 0) // { } or < >
-			}
-			e = skipTrivia(src, e)
-			if p := skipTrivia(src, e+1); byteAt(src, e) == ',' || byteAt(src, e) == '>' && byteAt(src, p) == '(' && arrowAfterParen(src, p) {
-				return false // a list continues, or the list ends before arrow parameters: <const T = {}>(x) =>
-			}
-		}
-		if v := byteAt(src, v); byteAt(src, j) == ',' || hasWord(src, j, "extends") ||
-			byteAt(src, j) == '=' && v != '"' && v != '\'' && v != '{' && v != '<' {
-			return false // a const type parameter: <const T,>(...), <const T extends U>(...)
+		// TypeScript's own .tsx rule: <const T, / <const T = / <const T extends U
+		// start a generic arrow, never a JSX tag.
+		if j = skipTrivia(src, j); byteAt(src, j) == ',' || byteAt(src, j) == '=' ||
+			hasWord(src, j, "extends") && strings.IndexByte("=>/", byteAt(src, skipTrivia(src, j+7))) < 0 {
+			return false
 		}
 	}
 	l.pos = i
