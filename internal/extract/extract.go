@@ -219,6 +219,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	caseLabel := false
 	typeAlias := false
 	inInit := false
+	fnExpr := false // a function expression's body is coming: it ends a value
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -230,7 +231,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	}
 	endStmt := func() {
 		cur, typeAlias, pending, last, moduleDone = c, false, block, tStmt, false
-		inInit, caseLabel = false, false
+		inInit, caseLabel, fnExpr = false, false, false
 		clearType()
 	}
 	onNewline := func() {
@@ -367,7 +368,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				childCtx.typed = true
 			}
 			arrowBody := child == block && last == tArrow
-			exprBody := arrowBody || (k == block && inInit)
+			exprBody := arrowBody || (k == block && (inInit || fnExpr))
+			if child == block {
+				fnExpr = false
+			}
 			l.code(child, childCtx, false, '}')
 			last = tValue
 			if child == block || declBody {
@@ -469,6 +473,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				asyncKw = !prev.endsExpr()
 			case "function":
 				fnKw, declName = true, true
+				fnExpr = fnExpr || k == block && (prev == tOp || prev == tAssign || prev == tComma) && !afterExportWord(src, start)
 			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
 				"yield", "extends", "with":
 				last = tOp
@@ -1168,6 +1173,16 @@ func arrowAfterParen(src []byte, i int) bool {
 		return hasReturnTypeArrow(src, j+1, true)
 	}
 	return false
+}
+
+// afterExportWord reports whether the token before i is export or default,
+// so a function keyword at i starts a declaration, not an expression.
+func afterExportWord(src []byte, i int) bool {
+	j := i
+	for j > 0 && src[j-1] <= ' ' {
+		j--
+	}
+	return bytes.HasSuffix(src[:j], []byte("export")) || bytes.HasSuffix(src[:j], []byte("default"))
 }
 
 // hasWord reports whether src[i:] starts with word as a whole identifier.
