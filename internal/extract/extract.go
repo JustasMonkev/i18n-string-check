@@ -375,7 +375,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
 				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
-				(k == paren && last == tComma || last == tAssign) && assignedAfter(src, l.pos-1, false):
+				(k == paren && last == tComma || last == tAssign || wasReturnWord) && assignedAfter(src, l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -433,7 +433,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
-				(k == paren && last == tComma || last == tAssign) && assignedAfter(src, l.pos-1, false))
+				(k == paren && last == tComma || last == tAssign || wasReturnWord) && assignedAfter(src, l.pos-1, false))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -879,8 +879,20 @@ func assignedAfter(src []byte, i int, forHead bool) bool {
 // regexCanStart reports whether a '/' at i starts a regex literal, judged by
 // the previous significant byte (an operator or opening bracket).
 func regexCanStart(src []byte, i int) bool {
-	for i > 0 && src[i-1] <= ' ' {
-		i--
+	for {
+		for i > 0 && src[i-1] <= ' ' {
+			i--
+		}
+		if i < 2 || src[i-1] != '/' || src[i-2] != '*' {
+			break
+		}
+		// Step back over a block comment, searching a bounded window.
+		lo := max(0, i-1024)
+		open := bytes.LastIndex(src[lo:i-2], []byte("/*"))
+		if open < 0 {
+			break
+		}
+		i = lo + open
 	}
 	if i == 0 || strings.IndexByte("(,=:[!&|?{;", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
 		return true // after an operator, an opening bracket or an arrow =>
@@ -1261,8 +1273,8 @@ func uniSpace(src []byte, i int) int {
 func spacedTypeArgs(src []byte, i int) bool {
 	s := src[:min(i+512, len(src))]
 	end := skipBalanced(s, i, '<', '>', 0)
-	if next := byteAt(src, skipTrivia(src, end)); s[end-1] != '>' || next != '(' && next != '`' {
-		return false // type arguments precede a call or a tagged template
+	if next := byteAt(src, skipTrivia(src, end)); s[end-1] != '>' || strings.IndexByte("(`;),]}", next) < 0 {
+		return false // type arguments precede a call or a tagged template, or end an instantiation expression
 	}
 	inner, depth := src[i+1:end-1], 0
 	for j, b := range inner {
