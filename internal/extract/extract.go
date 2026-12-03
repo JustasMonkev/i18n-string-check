@@ -552,9 +552,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tStmt // a regex may start the next statement
 				}
 			case "as", "satisfies":
-				if (prev.endsExpr() || prev == tGt) && !afterNewline {
+				if (prev.endsExpr() || prev == tGt) && !afterNewline && !wasFnKw {
 					last, typeMode = tTypeOp, true
-				} // otherwise a plain identifier, as in as(x)
+				} // otherwise a plain identifier, as in as(x) or function as() {}
 			case "else", "try", "finally", "do":
 				last = tBlockKw
 			case "case":
@@ -926,8 +926,8 @@ func regexCanStart(src []byte, i int) bool {
 	if i >= 2 && (src[i-1] == '+' || src[i-1] == '-') && src[i-2] == src[i-1] {
 		return false // a++ / b: postfix update, then division
 	}
-	if i == 0 || strings.IndexByte("(,=:[!&|?{};+-*%^~<", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
-		return true // after an operator, an opening bracket or an arrow =>
+	if i == 0 || strings.IndexByte("(,=:[!&|?{};+-*%^~<>", src[i-1]) >= 0 {
+		return true // after an operator (including => and relational/shift), an opening bracket or a block
 	}
 	j := i
 	for j > 0 && isIdentPart(src[j-1]) {
@@ -1508,9 +1508,11 @@ func (l *lexer) skipQuoted() bool {
 // scanned but never emitted.
 func (l *lexer) template(c ctx, inType bool) {
 	start := l.pos
+	sc := c
+	sc.typeExpr = sc.typeExpr || inType // ${...} of a template literal type holds types
 	end, hasSubst, ok := scanTemplate(l.src, start, func(open int) int {
 		l.pos = open + 1
-		l.code(subst, c, false, '}')
+		l.code(subst, sc, false, '}')
 		return l.pos
 	})
 	l.pos = end
