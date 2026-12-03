@@ -277,6 +277,11 @@ func TestStatementBoundaries(t *testing.T) {
 		{"division after object method", "a.js", `const n = ({ m() {} }.m / 2); const label = "Sign in now";`, "Sign in now"},
 		{"TSX generic arrow constraint", "a.tsx", `const f = <T extends { label: "Sign in later" }>(x: T) => x; const label = "Sign in now";`, "Sign in now"},
 		{"TSX generic arrow default", "a.tsx", `const f = <T = { label: "Sign in later" },>(x: T) => x; const label = "Sign in now";`, "Sign in now"},
+		{"JS comparison before paren", "a.js", `const cmp = left<({ label: "Sign in now" });`, "Sign in now"},
+		{"TS comparison before paren", "a.ts", `const cmp = left<({ label: "Sign in now" });`, "Sign in now"},
+		{"TS function type argument", "a.ts", `const x = f<(a: { label: "Sign in later" }) => void>(); const label = "Sign in now";`, "Sign in now"},
+		{"of as a variable", "a.js", `const of = 4; const n = of / 2; const label = "Sign in now";`, "Sign in now"},
+		{"regex after for-of", "a.js", `for (const [a] of /a/.exec(s)) {} const label = "Sign in now";`, "Sign in now"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			requireOneLiteral(t, extractSource(t, tc.path, tc.source, 8), tc.want)

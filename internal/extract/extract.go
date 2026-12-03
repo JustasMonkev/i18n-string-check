@@ -52,8 +52,11 @@ func BytesFiltered(path string, content []byte, minLength int, worth MatchFunc) 
 	}
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".ts", ".mts", ".cts":
+		l.ts = true
+	case ".tsx":
+		l.ts, l.jsx = true, true
 	default:
-		l.jsx = true // .tsx, .jsx and .js all allow JSX
+		l.jsx = true // .jsx and .js allow JSX
 	}
 	l.code(block, ctx{}, false, 0)
 	if l.err != "" && len(l.literals) > 0 {
@@ -136,6 +139,7 @@ type lexer struct {
 	src                    []byte
 	pos                    int
 	jsx                    bool
+	ts                     bool // TypeScript: identifiers can take type arguments
 	path                   string
 	minLength              int
 	worth                  MatchFunc
@@ -307,7 +311,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos++ // type assertion in .ts, or a generic arrow (in .tsx once JSX is ruled out)
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
-		case ch == '<' && (typeMode || typeAlias || c.typeExpr || (last == tIdent && (src[l.pos-1] > ' ' || spacedTypeArgs(src, l.pos)))):
+		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
+			((src[l.pos-1] > ' ' && l.peek(1) != '(') || spacedTypeArgs(src, l.pos))):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
 				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
@@ -451,9 +456,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				asyncKw = !prev.endsExpr()
 			case "function":
 				fnKw, declName = true, true
-			case "return", "typeof", "instanceof", "in", "of", "new", "delete", "throw",
+			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
 				"yield", "extends", "keyof", "with":
 				last = tOp
+			case "of":
+				if k == paren && (prev == tIdent || prev == tValue) {
+					last = tOp // for (x of xs); elsewhere of is a plain name
+				}
 			case "void":
 				if !typeAlias && !c.typeExpr {
 					last = tOp // void x; as a type, void ends the type
