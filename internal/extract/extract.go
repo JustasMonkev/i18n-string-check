@@ -924,7 +924,7 @@ func regexCanStart(src []byte, i int) bool {
 	if i >= 2 && (src[i-1] == '+' || src[i-1] == '-') && src[i-2] == src[i-1] {
 		return false // a++ / b: postfix update, then division
 	}
-	if i == 0 || strings.IndexByte("(,=:[!&|?{;+-*%^~<", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
+	if i == 0 || strings.IndexByte("(,=:[!&|?{};+-*%^~<", src[i-1]) >= 0 || src[i-1] == '>' && i >= 2 && src[i-2] == '=' {
 		return true // after an operator, an opening bracket or an arrow =>
 	}
 	j := i
@@ -1403,7 +1403,8 @@ func arrowAfterParen(src []byte, i int) bool {
 
 // hasWord reports whether src[i:] starts with word as a whole identifier.
 func hasWord(src []byte, i int, word string) bool {
-	return bytes.HasPrefix(src[i:], []byte(word)) && !isIdentPart(byteAt(src, i+len(word)))
+	j := i + len(word)
+	return bytes.HasPrefix(src[i:], []byte(word)) && (!isIdentPart(byteAt(src, j)) || uniSpace(src, j) > 0 || lineTerm(src, j) > 0)
 }
 
 // continuesLine reports whether the token at i continues the previous line's
@@ -1533,7 +1534,7 @@ func (l *lexer) jsxElement(c ctx) bool {
 	}
 	if next := skipTrivia(src, i); !strings.ContainsRune(">/{", rune(byteAt(src, next))) && !isIdentStart(byteAt(src, next)) ||
 		bytes.HasPrefix(src[next:], []byte("extends")) && byteAt(src, skipTrivia(src, next+7)) != '=' && next+7 < len(src) &&
-			(src[next+7] <= ' ' || src[next+7] == '/') {
+			(src[next+7] <= ' ' || src[next+7] == '/' || uniSpace(src, next+7) > 0 || lineTerm(src, next+7) > 0) {
 		return false // a generic arrow function such as <T,>(...) or <T extends U>(...)
 	}
 	if string(name) == "const" && isIdentStart(byteAt(src, skipTrivia(src, i))) {
