@@ -344,10 +344,11 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
 			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0) || spacedTypeArgs(src, l.pos)) ||
-			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos)):
+			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos) ||
+			k == classBody && !inInit && l.ts && (last == tValue || wasBracketEnd)): // "name"<T>() or [key]<T>() method
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
-				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
+				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || k == classBody && !inInit {
 					angle = angleParams
 				} else {
 					angle = angleExpr
@@ -774,7 +775,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 				if next == ch || next == '=' {
 					l.pos++
-					last = tOp
+					last, stayType = tOp, false // && || &= |= end any type
 				}
 			case '!':
 				if next == '=' {
@@ -1531,9 +1532,7 @@ func (l *lexer) jsxElement(c ctx) bool {
 		return true
 	}
 	nameStart := i
-	for i < len(src) && isJSXNamePart(src[i]) {
-		i++
-	}
+	i = jsxNameEnd(src, i)
 	if i == nameStart || !isIdentStart(src[nameStart]) {
 		return false
 	}
@@ -1592,9 +1591,7 @@ func (l *lexer) jsxElement(c ctx) bool {
 			l.code(jsxExpr, c, false, '}')
 		case isJSXNamePart(ch):
 			start := l.pos
-			for l.pos < len(src) && isJSXNamePart(src[l.pos]) {
-				l.pos++
-			}
+			l.pos = jsxNameEnd(src, l.pos)
 			ac := c
 			ac.attr = hiddenAttr
 			switch string(src[start:l.pos]) {
@@ -1656,10 +1653,7 @@ func (l *lexer) jsxChildren(c ctx, name []byte) {
 		case '<':
 			if i := skipTrivia(src, l.pos+1); byteAt(src, i) == '/' {
 				i = skipTrivia(src, i+1)
-				end := i
-				for end < len(src) && isJSXNamePart(src[end]) {
-					end++
-				}
+				end := jsxNameEnd(src, i)
 				closing := src[i:end]
 				end = skipTrivia(src, end)
 				if byteAt(src, end) != '>' || !bytes.Equal(closing, name) {
@@ -1798,6 +1792,15 @@ var identByte = func() (t [256]byte) {
 
 func isJSXNamePart(c byte) bool { return isIdentPart(c) || c == '-' || c == '.' || c == ':' }
 func isJSXTextEnd(c byte) bool  { return c == '<' || c == '>' || c == '{' || c == '}' }
+
+// jsxNameEnd returns the end of a JSX tag or attribute name starting at i,
+// stopping at Unicode whitespace and line terminators.
+func jsxNameEnd(src []byte, i int) int {
+	for i < len(src) && isJSXNamePart(src[i]) && uniSpace(src, i) == 0 && lineTerm(src, i) == 0 {
+		i++
+	}
+	return i
+}
 
 // unquoteJS decodes the escape sequences of a JavaScript string or template
 // body. It follows JavaScript rather than Go escape rules: any quote may be
