@@ -580,7 +580,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 
 			case "type":
 				if l.ts && k == block && (!prev.endsExpr() || afterNewline || string(wordBefore(src, start)) == "declare") && (isIdentStart(next) || next == '\\') &&
-					lineEnd(src[:l.skipTrivia()], l.pos) == l.skipTrivia() { // type Name on one line
+					lineEnd(src[:l.skipTrivia()], l.pos) == l.skipTrivia() && aliasFollows(src, l.skipTrivia()) { // type Name = / type Name<
 					last, typeAlias = tOp, true
 				} else if cur.exported && (next == '{' || next == '*') {
 					last = tOp // import type { ... } / export type * from
@@ -603,7 +603,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			}
 		case isDigit(ch) || (ch == '.' && isDigit(l.peek(1))):
-			for l.pos < len(src) && (isIdentPart(src[l.pos]) || src[l.pos] == '.') {
+			for l.pos < len(src) && (isIdentPart(src[l.pos]) || src[l.pos] == '.') && uniSpace(src, l.pos) == 0 && lineTerm(src, l.pos) == 0 {
 				l.pos++
 			}
 			last = tValue
@@ -741,8 +741,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					last = tOp
 				}
 			case '>':
-				if angles == 0 && !typeMode && pending == block {
-					last = tOp // greater-than or shift, not a type closer (or class heritage)
+				if angles == 0 && pending == block {
+					last = tOp // greater-than or shift, not a type closer (or class heritage); ends an assertion type
 					break
 				}
 				if angles < 64 {
@@ -973,6 +973,13 @@ func regexCanStart(src []byte, i int) bool {
 		j--
 	}
 	return exprKeyword(src[j:i]) // after a keyword that expects an expression
+}
+
+// aliasFollows reports whether the name at i continues a type alias
+// declaration: type Name = ... or type Name<T> = ...
+func aliasFollows(src []byte, i int) bool {
+	j := skipTrivia(src, identEnd(src, i))
+	return byteAt(src, j) == '<' || byteAt(src, j) == '=' && byteAt(src, j+1) != '=' && byteAt(src, j+1) != '>'
 }
 
 // isMethodModifier reports whether word can precede an object method name.
