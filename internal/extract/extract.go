@@ -443,7 +443,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			l.pos++
 		case isIdentStart(ch):
 			start := l.pos
-			for l.pos < len(src) && isIdentPart(src[l.pos]) && uniSpace(src, l.pos) == 0 {
+			for l.pos < len(src) && isIdentPart(src[l.pos]) && uniSpace(src, l.pos) == 0 && lineTerm(src, l.pos) == 0 {
 				l.pos++
 			}
 			prev := last
@@ -485,6 +485,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				p, decl := prev, wasExportWord
 				if wasAsync {
 					p, decl = beforeAsync, asyncAfterExport // return async function () {}
+				}
+				if afterNewline && (endsWithWord(src, start, "return") || endsWithWord(src, start, "yield")) {
+					decl = true // return\nfunction f() {}: the line break ends the return
 				}
 				fnExpr = fnExpr || k == block && (p == tOp || p == tAssign || p == tComma) && !decl
 			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
@@ -805,6 +808,15 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 		}
 	}
 	return len(src)
+}
+
+// endsWithWord reports whether the code before i, ignoring whitespace, ends
+// with word as a whole identifier.
+func endsWithWord(src []byte, i int, word string) bool {
+	for i > 0 && src[i-1] <= ' ' {
+		i--
+	}
+	return bytes.HasSuffix(src[:i], []byte(word)) && (i == len(word) || !isIdentPart(src[i-len(word)-1]))
 }
 
 // prevByte returns the last non-whitespace byte before i, or 0.
@@ -1202,7 +1214,9 @@ func spacedTypeArgs(src []byte, i int) bool {
 				return false
 			}
 		case ';':
-			return false
+			if depth == 0 {
+				return false // a statement end; inside { } it separates type members
+			}
 		case '&', '|':
 			if byteAt(inner, j+1) == b {
 				return false
