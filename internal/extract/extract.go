@@ -968,9 +968,15 @@ func (l *lexer) assignedAfter(i int, forHead bool) bool {
 func prevSig(src []byte, i int) int {
 	for {
 		crossed := false
-		for i > 0 && src[i-1] <= ' ' {
-			crossed = crossed || src[i-1] == '\n'
-			i--
+		for i > 0 {
+			if src[i-1] <= ' ' {
+				crossed = crossed || src[i-1] == '\n'
+				i--
+			} else if n := uniSpaceBefore(src, i); n > 0 {
+				i -= n
+			} else {
+				break
+			}
 		}
 		if crossed { // the previous line may end in a // comment
 			ls := max(0, i-1024)
@@ -994,6 +1000,19 @@ func prevSig(src []byte, i int) int {
 		i = lo + open
 	}
 	return i
+}
+
+// uniSpaceBefore returns the byte length of a Unicode space or line
+// terminator ending just before i, or 0.
+func uniSpaceBefore(src []byte, i int) int {
+	if src[i-1] < 0x80 {
+		return 0
+	}
+	r, n := utf8.DecodeLastRune(src[:i])
+	if r == '\uFEFF' || r == '\u2028' || r == '\u2029' || unicode.Is(unicode.Zs, r) {
+		return n
+	}
+	return 0
 }
 
 // objectLiteralAt reports whether the '{' at i opens an object literal (an
@@ -1305,7 +1324,14 @@ func isTypeOpKeyword(word []byte) bool {
 // a ':' inside a ternary) form a TypeScript arrow return type followed by '=>'.
 // The scan is bounded so malformed or adversarial input stays linear.
 func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
-	s := src[:min(i+1024, len(src))]
+	ok, _ := returnTypeArrow(src, i, allowBareIdent, 1024)
+	return ok
+}
+
+// returnTypeArrow is hasReturnTypeArrow scanning at most limit bytes; it
+// also returns where the scan stopped, so callers can charge a budget.
+func returnTypeArrow(src []byte, i int, allowBareIdent bool, limit int) (bool, int) {
+	s := src[:min(i+limit, len(src))]
 	cond := 0
 	sawExtends := false
 	lastWasTypeAtom := false
@@ -1316,28 +1342,28 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 	for {
 		i = skipTrivia(s, i)
 		if i >= len(s) {
-			return false
+			return false, i
 		}
 		wasGenericParams := lastWasGenericParams
 		lastWasGenericParams = false
 		switch ch := s[i]; {
 		case ch == '=':
 			if byteAt(s, i+1) != '>' {
-				return false
+				return false, i
 			}
 			i += 2
 			if !lastWasParamParen {
-				return !singleIdent || allowBareIdent
+				return !singleIdent || allowBareIdent, i
 			}
 			// Function-type arrow inside the return type (or an else-branch arrow):
 			// keep scanning for the outer runtime arrow.
 			lastWasParamParen, lastWasTypeAtom, sawExtends, singleIdent = false, false, false, false
 			atoms++
 		case ch == ';' || ch == ')' || ch == ']' || ch == '}' || ch == ',':
-			return false
+			return false, i
 		case ch == '?':
 			if !sawExtends {
-				return false
+				return false, i
 			}
 			sawExtends = false
 			cond++
@@ -1346,7 +1372,7 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 			i++
 		case ch == ':':
 			if cond == 0 {
-				return false
+				return false, i
 			}
 			cond--
 			sawExtends = false
@@ -1355,12 +1381,12 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 			i++
 		case ch == '(':
 			if lastWasTypeAtom && !wasGenericParams {
-				return false
+				return false, i
 			}
 			open := i
 			i = skipBalanced(s, i, '(', ')', 0)
 			if i > len(s) || s[i-1] != ')' {
-				return false
+				return false, i
 			}
 			lastWasParamParen = wasGenericParams || looksLikeParamList(s, open, i)
 			lastWasTypeAtom = true
@@ -1372,7 +1398,7 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 			atoms++
 		case ch == '{':
 			if lastWasTypeAtom {
-				return false
+				return false, i
 			}
 			i = skipBalanced(s, i, '{', '}', 0)
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
@@ -1384,42 +1410,42 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 			atoms++
 		case ch == '|' || ch == '&':
 			if byteAt(s, i+1) == ch || byteAt(s, i+1) == '=' {
-				return false
+				return false, i
 			}
 			i++
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
 			atoms++
 		case ch == '.':
 			if byteAt(s, i+1) == '.' {
-				return false
+				return false, i
 			}
 			i++
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
 			atoms++
 		case ch == '\'' || ch == '"':
 			if lastWasTypeAtom {
-				return false
+				return false, i
 			}
 			i, _ = skipQuotedBytes(s, i)
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
 			atoms++
 		case ch == '`':
 			if lastWasTypeAtom {
-				return false
+				return false, i
 			}
 			i = skipTemplateBytes(s, i, 0)
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
 			atoms++
 		case ch == '-':
 			if lastWasTypeAtom || !isDigit(byteAt(s, i+1)) {
-				return false
+				return false, i
 			}
 			i++
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, false, false
 			atoms++
 		case isDigit(ch):
 			if lastWasTypeAtom {
-				return false
+				return false, i
 			}
 			for i < len(s) && (isIdentPart(s[i]) || s[i] == '.') {
 				i++
@@ -1442,14 +1468,14 @@ func hasReturnTypeArrow(src []byte, i int, allowBareIdent bool) bool {
 				atoms++
 			default:
 				if lastWasTypeAtom {
-					return false
+					return false, i
 				}
 				singleIdent = atoms == 0
 				atoms++
 				lastWasParamParen, lastWasTypeAtom = false, true
 			}
 		default:
-			return false
+			return false, i
 		}
 	}
 }
@@ -1678,7 +1704,9 @@ func (l *lexer) arrowAfterParen(i int) bool {
 		case '=':
 			ok = byteAt(src, j+1) == '>'
 		case ':':
-			ok = hasReturnTypeArrow(src, j+1, true)
+			var stop int
+			ok, stop = returnTypeArrow(src, j+1, true, 1024+l.typeArgBudget)
+			l.typeArgBudget -= max(0, stop-j-1024)
 		}
 	}
 	l.arrowAt, l.arrowVal = i+1, ok

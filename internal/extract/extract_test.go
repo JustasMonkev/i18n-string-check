@@ -945,6 +945,15 @@ func TestLongQuotedMethodParameters(t *testing.T) {
 	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
 }
 
+func TestLongArrowReturnType(t *testing.T) {
+	var b strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&b, "property%d?: number; ", i)
+	}
+	src := `const f = ({"Sign in now": x}: {y: string}): {` + b.String() + `} => ({});`
+	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
+}
+
 func TestTemplateLiteralTypesSkipped(t *testing.T) {
 	for _, tc := range []struct{ name, source string }{
 		{"type alias", "type T = `Sign in later`;"},
@@ -1012,6 +1021,7 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"nested rest array pattern", "a.js", `const [a, ...[{"Sign in now": label}]] = xs;`, "Sign in now"},
 		{"arrow parameter default with jsx paren", "a.tsx", `const f = ({"Sign in now": x}: {y: string}, element = <div>)</div>) => x;`, "Sign in now"},
 		{"arrow parameter default with jsx fragment", "a.jsx", `const f = ({"Sign in now": x}, element = <>)</>) => x;`, "Sign in now"},
+		{"setter after nbsp parameter pattern", "a.ts", "const o = { set\u00a0value({\"Sign in now\": x}: {y: string}) {} };", "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"spread array argument", "a.js", `f(...[{"Sign in later": 1}]); const label = "Sign in now";`, "Sign in now"},
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
