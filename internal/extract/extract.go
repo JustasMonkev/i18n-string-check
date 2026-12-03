@@ -201,6 +201,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	typeMode := false
 	angles := 0
 	angle := angleNone
+	angleDecl := false // the open <...> belongs to a function or method declaration
 	fnTypeParams := false
 	retType := false
 	var extendsMask uint64
@@ -253,6 +254,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		}
 		if (typeMode || (k == block && (cur != c || typeAlias || inInit))) && (last.endsExpr() || last == tGt) &&
 			(!continuesLine(src, l.skipTrivia()) ||
+				// A line break ends a type before ( or [: let x: T\n[1].forEach(f)
+				typeMode && angles == 0 && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
 				moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
 				// After an arrow function's body only , or : continues the
 				// expression, so anything else on the next line starts a new statement.
@@ -360,6 +363,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				} else {
 					angle = angleExpr
 				}
+				angleDecl = wasDeclName || wasFnKw
 			} else if angles == 0 && last == tTypeOp {
 				angle = angleFnType
 			}
@@ -511,6 +515,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			declName = wasFnKw ||
 				(k == classBody && (prev == tStart || prev == tStmt || prev == tIdent || (afterNewline && (prev.endsExpr() || prev == tGt)))) ||
 				(k == object && (prev == tStart || prev == tComma || wasAsync))
+			if declName && (k == classBody || k == object) && (next == '(' || next == '<') {
+				break // a method named like a keyword: delete<T>() {}, new() {}
+			}
 			switch word := src[start:l.pos]; string(word) {
 			case "require":
 				require = true
@@ -689,8 +696,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			case '?':
 				sig := next // ?. and ?? are adjacent; otherwise look past trivia
-				if next != '.' && next != '?' {
-					sig = byteAt(src, l.skipTrivia())
+				if next == '.' && isDigit(byteAt(src, l.pos+1)) {
+					sig = 0 // a ternary with a decimal: c ? .5 : d
+				} else if next != '.' && next != '?' {
+					if sig = byteAt(src, l.skipTrivia()); sig == '.' || sig == '?' {
+						sig = 0 // c ? .5 : d, not optional chaining
+					}
 				}
 				switch sig {
 				case '.':
@@ -762,6 +773,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						last = tOp
 					case angleExpr, angleParams:
 						last = tGt
+						declName = a == angleParams && angleDecl // f<T>(params): still a declaration's parameters
 					case angleFnType:
 						fnTypeParams = true
 						last, stayType = tGt, true
