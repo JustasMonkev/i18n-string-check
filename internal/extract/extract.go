@@ -242,12 +242,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	control := false
 	specifier := false
 	moduleDone := false
-	importKw := false // the statement began with import (for import x = N.x)
+	importKw := false   // the statement began with import (for import x = N.x)
+	fromClause := false // import ... / export { ... } / export * as ns: a from clause may still follow
 	clearType := func() {
 		typeMode, angles, angle, retType, extendsMask, condType = false, 0, angleNone, false, 0, 0
 	}
 	endStmt := func() {
-		cur, typeAlias, pending, last, moduleDone, importKw = c, false, block, tStmt, false, false
+		cur, typeAlias, pending, last, moduleDone, importKw, fromClause = c, false, block, tStmt, false, false, false
 		inInit, caseLabel, fnExpr, declList = false, false, false, false
 		clearType()
 	}
@@ -273,7 +274,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				// expression, so anything else on the next line starts a new statement.
 				arrowEnd && strings.IndexByte(",:", byteAt(src, l.skipTrivia())) < 0) {
 			// Automatic semicolon insertion ends the statement and any type.
-			if k == block && (cur != c || typeAlias || inInit) && pending == block && (last != tGt || typeAlias || exprGt) {
+			if k == block && (cur != c || typeAlias || inInit) && pending == block && (last != tGt || typeAlias || exprGt) &&
+				!(fromClause && !moduleDone && hasWord(src, l.skipTrivia(), "from")) { // import x\nfrom "y"
 				endStmt()
 			}
 			if angles == 0 {
@@ -618,6 +620,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						cur.exported = true
 						specifier = word[0] == 'i'
 						importKw = importKw || word[0] == 'i'
+						fromClause = fromClause || word[0] == 'i' || next == '{' || next == '*'
 					}
 				}
 			case "from":
@@ -1953,10 +1956,7 @@ func (l *lexer) jsxElement(c ctx) bool {
 		return false // a generic arrow function such as <T,>(...) or <T extends U>(...)
 	}
 	if string(name) == "const" && isIdentStart(byteAt(src, skipTrivia(src, i))) {
-		j := skipTrivia(src, i)
-		for j < len(src) && isIdentPart(src[j]) {
-			j++
-		}
+		j := identEnd(src, skipTrivia(src, i)) // stops at escapes' end and Unicode spaces
 		// TypeScript's own .tsx rule: <const T, / <const T = / <const T extends U
 		// start a generic arrow, never a JSX tag.
 		if j = skipTrivia(src, j); byteAt(src, j) == ',' || byteAt(src, j) == '=' ||
