@@ -242,11 +242,12 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	control := false
 	specifier := false
 	moduleDone := false
+	importKw := false // the statement began with import (for import x = N.x)
 	clearType := func() {
 		typeMode, angles, angle, retType, extendsMask, condType = false, 0, angleNone, false, 0, 0
 	}
 	endStmt := func() {
-		cur, typeAlias, pending, last, moduleDone = c, false, block, tStmt, false
+		cur, typeAlias, pending, last, moduleDone, importKw = c, false, block, tStmt, false, false
 		inInit, caseLabel, fnExpr, declList = false, false, false, false
 		clearType()
 	}
@@ -265,7 +266,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				typeMode && angles == 0 && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
 				// A bare declarator name continues only with = , : or !: let x\n[1].forEach(f)
 				bindingName && strings.IndexByte("=,:!", byteAt(src, l.skipTrivia())) < 0 ||
-				moduleDone && last == tValue && strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
+				// A finished module statement, or import x = N.x / require("y"), ends before ( or [.
+				moduleDone && (last == tValue || (last == tIdent || last == tCloseParen) && importKw && !require) &&
+					strings.IndexByte("([", byteAt(src, l.skipTrivia())) >= 0 ||
 				// After an arrow function's body only , or : continues the
 				// expression, so anything else on the next line starts a new statement.
 				arrowEnd && strings.IndexByte(",:", byteAt(src, l.skipTrivia())) < 0) {
@@ -614,6 +617,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					if k == block {
 						cur.exported = true
 						specifier = word[0] == 'i'
+						importKw = importKw || word[0] == 'i'
 					}
 				}
 			case "from":
@@ -721,6 +725,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						}
 						last, stayType = tTypeOp, true // generic parameter default, as in <T = string>
 					} else {
+						if importKw && k == block && ternary == 0 {
+							moduleDone = true // import x = N.x: only a name or require("y") follows
+						}
 						if (k == block && !typeAlias) || k == enumBody || k == pattern || k == classBody || k == bracket && c.binding {
 							inInit = true // enumBody: the whole initializer only computes a value
 						}
@@ -753,6 +760,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					}
 					last = tOp // an optional TypeScript member
 				default:
+					if k == classBody && !inInit && (wasDeclName || last == tValue || wasBracketEnd) && (sig == '(' || sig == '<') {
+						declName, bracketEnd = wasDeclName, wasBracketEnd // an optional method: f?(x) {}, f?<T>(x) {}
+						break
+					}
 					if typeMode && angles < 64 && extendsMask&(1<<angles) != 0 {
 						extendsMask &^= 1 << angles
 						condType++
@@ -837,8 +848,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 						l.pos++
 					}
 					last = tOp
-				} else if !last.endsExpr() {
-					last = tOp
+				} else if !last.endsExpr() || !l.ts || afterNewline {
+					last = tOp // prefix negation; JavaScript has no postfix !, and TypeScript's needs no line break before it
 				} // else: TypeScript non-null assertion
 			default:
 				last = tOp
