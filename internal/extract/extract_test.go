@@ -571,6 +571,7 @@ func TestDecoratorArgsBalancing(t *testing.T) {
 		{"regex after else block", "@annotate(function(){ if (x) {} else {} /[(]/.test(x); }, \"Sign in now\") export class A {}", ""},
 		{"regex after nested block", "@annotate(function(){ { } /[(]/.test(x); }, \"Sign in now\") export class A {}", ""},
 		{"division after object literal", "@annotate(+{} / 2, \"Sign in now\") export class A {} // comment", ""},
+		{"escaped decorator name", "@\\u0061nnotate(\"Sign in now\") export class A {}", ""},
 		{"non-exported class still emits", `@annotate("(", "Sign in now") class A {}`, "Sign in now"},
 		{"exported class method still emits", `@annotate("(", "Filtered out") export class A { m() { return "Sign in now"; } }`, "Sign in now"},
 		{"statement after exported class still emits", `@annotate("(", "Filtered out") export class A {} const label = "Sign in now";`, "Sign in now"},
@@ -888,6 +889,15 @@ func TestLongSpacedTypeArguments(t *testing.T) {
 	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
 }
 
+func TestLongArrowParameters(t *testing.T) {
+	var b strings.Builder
+	for i := range 80 {
+		fmt.Fprintf(&b, "property%d: number; ", i)
+	}
+	src := `const f = ({"Sign in now": x}: {` + b.String() + `}) => x;`
+	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
+}
+
 func TestTemplateLiteralTypesSkipped(t *testing.T) {
 	for _, tc := range []struct{ name, source string }{
 		{"type alias", "type T = `Sign in later`;"},
@@ -942,7 +952,11 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"generic function parameter pattern", "a.ts", `function f<T>({"Sign in now": label}: {x: string}) {}`, "Sign in now"},
 		{"generic method parameter pattern", "a.ts", `class C { m<T>({"Sign in now": label}: {x: string}) {} }`, "Sign in now"},
 		{"generic object method parameter pattern", "a.ts", `const o = { m<T>({"Sign in now": label}: {x: string}) {} };`, "Sign in now"},
+		{"quoted method parameter pattern", "a.ts", `class C { "foo"({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
+		{"computed method parameter pattern", "a.ts", `class C { ["foo"]({"Sign in now": x}: {y: string}) {} }`, "Sign in now"},
+		{"quoted object method parameter pattern", "a.ts", `const o = { "foo"({"Sign in now": x}) {} };`, "Sign in now"},
 		// Object literals stay filtered as keys.
+		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
 		{"generic call object argument", "a.ts", `f<T>({"Sign in later": 1}); const label = "Sign in now";`, "Sign in now"},
 		{"object literal at substitution start", "a.ts", "const label = `${ {\"Sign in later\": 1}.x }` + \"Sign in now\";", "Sign in now"},
 		{"thrown array of objects", "a.js", `function f() { throw [{ "Sign in later": 1 }]; } const label = "Sign in now";`, "Sign in now"},

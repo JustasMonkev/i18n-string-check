@@ -154,7 +154,9 @@ type lexer struct {
 	triviaStart, triviaEnd int
 	decoratorEnd           int
 	decoratesExp           bool
-	typeArgBudget          int // extra bytes JSX type-argument scans may use
+	typeArgBudget          int // extra bytes long type-argument and parameter scans may use
+	arrowAt                int // cached arrowAfterParen: paren index + 1 and result
+	arrowVal               bool
 	ignore                 []bool
 }
 
@@ -384,7 +386,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList: // nested and later declarator patterns, not default values
 				child = pattern
 			case k == paren && (last == tStart || last == tComma) &&
-				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
+				(c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
 				k == paren && last == tStart && assignedAfter(src, l.pos-1, c.params == 3),
 				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false):
@@ -443,7 +445,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.typeExpr = typeMode || (k == block && typeAlias) || c.typeExpr
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
-				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
+				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
 				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && assignedAfter(src, l.pos-1, false))
 			if ch == '(' {
@@ -451,8 +453,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
 				if wasControl {
 					childCtx.params = 3 // a statement header such as for (...)
-				} else if wasFnKw || wasDeclName || wasCatch {
-					childCtx.params = 1 // function parameters or a catch binding
+				} else if wasFnKw || wasDeclName || wasCatch ||
+					(k == classBody && !inInit || k == object) && (last == tValue || wasBracketEnd) && bodyAfterParen(src, l.pos-1) {
+					childCtx.params = 1 // function parameters, a catch binding, or a "quoted"/[computed] method's parameters
 				} else if !last.endsExpr() || wasAsync {
 					childCtx.params = 2
 				}
@@ -833,9 +836,9 @@ func (l *lexer) decoratesExport() bool {
 
 func decoratorRun(src []byte, i int) (int, bool) {
 	for byteAt(src, i) == '@' {
-		i = skipTrivia(src, i+1)
-		for i < len(src) && (isIdentPart(src[i]) || src[i] == '.') {
-			i++
+		i = identEnd(src, skipTrivia(src, i+1))
+		for byteAt(src, i) == '.' { // @a.b.c
+			i = identEnd(src, i+1)
 		}
 		if i = skipTrivia(src, i); byteAt(src, i) == '<' { // @dec<T>(...)
 			i = skipTrivia(src, skipBalanced(src, i, '<', '>', 0))
@@ -1518,21 +1521,40 @@ func typeArgsBody(inner []byte) bool {
 
 // arrowAfterParen reports whether the parenthesized list at i is followed by
 // '=>' (or a return type and '=>'), making it arrow function parameters.
-// The scan is bounded so the whole lexer stays linear.
-func arrowAfterParen(src []byte, i int) bool {
+// It scans 1024 bytes plus the per-file budget and caches the last answer,
+// so the whole lexer stays linear.
+func (l *lexer) arrowAfterParen(i int) bool {
+	if l.arrowAt == i+1 {
+		return l.arrowVal
+	}
+	src := l.src
+	s := src[:min(i+1024+l.typeArgBudget, len(src))]
+	end := skipBalanced(s, i, '(', ')', 0)
+	l.typeArgBudget -= max(0, end-i-1024)
+	ok := false
+	if s[end-1] == ')' {
+		j := skipTrivia(src, end)
+		switch byteAt(src, j) {
+		case '=':
+			ok = byteAt(src, j+1) == '>'
+		case ':':
+			ok = hasReturnTypeArrow(src, j+1, true)
+		}
+	}
+	l.arrowAt, l.arrowVal = i+1, ok
+	return ok
+}
+
+// bodyAfterParen reports whether the parenthesized list at i is followed by a
+// function body, optionally after a return type: (...) { or (...): T {.
+func bodyAfterParen(src []byte, i int) bool {
 	s := src[:min(i+1024, len(src))]
 	end := skipBalanced(s, i, '(', ')', 0)
 	if s[end-1] != ')' {
 		return false
 	}
 	j := skipTrivia(src, end)
-	switch byteAt(src, j) {
-	case '=':
-		return byteAt(src, j+1) == '>'
-	case ':':
-		return hasReturnTypeArrow(src, j+1, true)
-	}
-	return false
+	return byteAt(src, j) == '{' || byteAt(src, j) == ':'
 }
 
 // hasWord reports whether src[i:] starts with word as a whole identifier.
