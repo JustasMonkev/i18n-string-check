@@ -222,6 +222,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	fnExpr := false // a function or class expression's body is coming: it ends a value
 	beforeAsync := tStart
 	exportWord, asyncAfterExport := false, false // export/default just before: a declaration follows
+	returnWord := false                          // return/yield just before: a line break ends it
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -294,8 +295,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		wasDot, wasRequire, wasControl, wasSpecifier, wasAsync, wasFnKw, wasDeclName, wasFnTypeParams, afterNewline := dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
-		wasExportWord := exportWord
-		exportWord = false
+		wasExportWord, wasReturnWord := exportWord, returnWord
+		exportWord, returnWord = false, false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -362,7 +363,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				child = pattern
 			case k == paren && (last == tStart || last == tComma) &&
 				(c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)),
-				k == bracket && c.binding && !inInit && (last == tStart || last == tComma):
+				k == bracket && c.binding && !inInit && (last == tStart || last == tComma),
+				k == paren && last == tStart && assignedAfter(src, l.pos-1):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -486,12 +488,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				if wasAsync {
 					p, decl = beforeAsync, asyncAfterExport // return async function () {}
 				}
-				if afterNewline && (endsWithWord(src, start, "return") || endsWithWord(src, start, "yield")) {
+				if afterNewline && wasReturnWord {
 					decl = true // return\nfunction f() {}: the line break ends the return
 				}
 				fnExpr = fnExpr || k == block && (p == tOp || p == tAssign || p == tComma) && !decl
-			case "return", "typeof", "instanceof", "in", "new", "delete", "throw",
-				"yield", "extends", "with":
+			case "return", "yield":
+				last, returnWord = tOp, true
+			case "typeof", "instanceof", "in", "new", "delete", "throw", "extends":
 				last = tOp
 			case "keyof":
 				if typeAlias || c.typeExpr || k == typeBody {
@@ -533,11 +536,15 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			case "from":
 				specifier = k == block && cur.exported
-			case "if", "while", "for":
+			case "if", "while", "for", "with":
 				control = next == '(' || word[0] == 'f' && hasWord(src, l.skipTrivia(), "await")
+				if word[0] == 'w' && word[1] == 'i' && !control {
+					last = tOp // import attributes: with { type: "json" }
+				}
 
 			case "type":
-				if k == block && (!prev.endsExpr() || afterNewline) && isIdentStart(next) {
+				if l.ts && k == block && (!prev.endsExpr() || afterNewline) && isIdentStart(next) &&
+					lineEnd(src[:l.skipTrivia()], l.pos) == l.skipTrivia() { // type Name on one line
 					last, typeAlias = tOp, true
 				} else if cur.exported && (next == '{' || next == '*') {
 					last = tOp // import type { ... } / export type * from
@@ -810,13 +817,20 @@ func skipBalanced(src []byte, i int, open, close byte, nesting int) int {
 	return len(src)
 }
 
-// endsWithWord reports whether the code before i, ignoring whitespace, ends
-// with word as a whole identifier.
-func endsWithWord(src []byte, i int, word string) bool {
-	for i > 0 && src[i-1] <= ' ' {
-		i--
+// assignedAfter reports whether the braces at i are followed by '=' or 'of',
+// making them a destructuring assignment target, as in ({ a } = obj). The
+// scan is bounded so the whole lexer stays linear.
+func assignedAfter(src []byte, i int) bool {
+	s := src[:min(i+1024, len(src))]
+	end := skipBalanced(s, i, '{', '}', 0)
+	if s[end-1] != '}' {
+		return false
 	}
-	return bytes.HasSuffix(src[:i], []byte(word)) && (i == len(word) || !isIdentPart(src[i-len(word)-1]))
+	j := skipTrivia(src, end)
+	if byteAt(src, j) == '=' {
+		return byteAt(src, j+1) != '=' && byteAt(src, j+1) != '>'
+	}
+	return hasWord(src, j, "of")
 }
 
 // prevByte returns the last non-whitespace byte before i, or 0.
