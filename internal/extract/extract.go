@@ -235,6 +235,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	bracketEnd, catchKw := false, false          // previous token: a closing ] / the catch keyword
 	bindingName := false                         // previous token: a declarator name with no initializer yet
 	restOp := false                              // previous token: ... at the start of a list element
+	exprGt := false                              // previous token: the > of expression type arguments, as in Array<string>
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -269,7 +270,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				// expression, so anything else on the next line starts a new statement.
 				arrowEnd && strings.IndexByte(",:", byteAt(src, l.skipTrivia())) < 0) {
 			// Automatic semicolon insertion ends the statement and any type.
-			if k == block && (cur != c || typeAlias || inInit) && pending == block && (last != tGt || typeAlias) {
+			if k == block && (cur != c || typeAlias || inInit) && pending == block && (last != tGt || typeAlias || exprGt) {
 				endStmt()
 			}
 			if angles == 0 {
@@ -317,7 +318,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		arrowEnd = false
 		wasExportWord, wasReturnWord, wasHeritageEnd, wasBracketEnd, wasCatch := exportWord, returnWord, heritageEnd, bracketEnd, catchKw
 		wasRest := restOp
-		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName, restOp = false, false, false, false, false, false, false
+		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName, restOp, exprGt = false, false, false, false, false, false, false, false
 		// After a complete annotation or assertion type, '<' is a comparison
 		// unless a valid type-argument list follows: x as number < y.
 		assertEnd := typeMode && angles == 0 && !typeAlias && !c.typeExpr && k != typeBody && last.endsExpr()
@@ -353,13 +354,13 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			}
 			last = tOp
 			clearType()
-		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
+		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && !(wasFnKw && l.ts) && l.jsxElement(cur):
 			last = tValue
-		case ch == '<' && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
+		case ch == '<' && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=' && !wasFnKw:
 			l.pos++ // type assertion in .ts, or a generic arrow (in .tsx once JSX is ruled out)
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
-		case ch == '<' && (typeMode && !(assertEnd && !l.typeArgList(l.pos)) || typeAlias || c.typeExpr || last == tIdent && l.ts &&
+		case ch == '<' && (typeMode && !(assertEnd && !l.typeArgList(l.pos)) || typeAlias || c.typeExpr || wasFnKw && l.ts || last == tIdent && l.ts &&
 			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0 &&
 				typeArgsBody(src[l.pos+1:skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0)])) || l.spacedTypeArgs(l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && l.spacedTypeArgs(l.pos) ||
@@ -367,7 +368,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			k == object && l.ts && (last == tValue || wasBracketEnd) && l.spacedTypeArgs(l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
-				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || k == classBody && !inInit ||
+				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || wasFnKw || k == classBody && !inInit ||
 					k == object && (last == tValue || wasBracketEnd) {
 					angle = angleParams
 				} else {
@@ -422,6 +423,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			heritage := child == block && pending != block
 			l.code(child, childCtx, false, '}')
 			last, heritageEnd = tValue, heritage
+			if wasExportWord && child == object && k == block && !hasWord(src, l.skipTrivia(), "from") {
+				moduleDone = true // export { x } is complete; only from may follow
+			}
 			if child == block || declBody {
 				clearType()
 				if k == block {
@@ -575,6 +579,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			case "await":
 				last, control = tOp, wasControl && next == '(' // for await (...)
 			case "const", "let", "var":
+				if word[0] == 'l' && !(isIdentStart(next) || strings.IndexByte("[{\\", next) >= 0) ||
+					word[0] == 'l' && isIdentStart(next) && isBinaryWord(src[l.skipTrivia():identEnd(src, l.skipTrivia())]) {
+					break // sloppy-mode let as a plain name: let / 2, let in o
+				}
 				last, declList = tDecl, declList || k == block || k == paren && c.params == 3
 			case "debugger", "break", "continue":
 				if k == block {
@@ -793,6 +801,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					case angleExpr, angleParams:
 						last = tGt
 						declName = a == angleParams && angleDecl // f<T>(params): still a declaration's parameters
+						exprGt = a == angleExpr
 					case angleFnType:
 						fnTypeParams = true
 						last, stayType = tGt, true
@@ -1024,6 +1033,15 @@ func regexCanStart(src []byte, i int) bool {
 func aliasFollows(src []byte, i int) bool {
 	j := skipTrivia(src, identEnd(src, i))
 	return byteAt(src, j) == '<' || byteAt(src, j) == '=' && byteAt(src, j+1) != '=' && byteAt(src, j+1) != '>'
+}
+
+// isBinaryWord reports whether word is a keyword binary operator.
+func isBinaryWord(word []byte) bool {
+	switch string(word) {
+	case "in", "instanceof", "as", "satisfies", "of":
+		return true
+	}
+	return false
 }
 
 // isMethodModifier reports whether word can precede an object method name.
