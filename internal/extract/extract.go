@@ -432,7 +432,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			childCtx.binding = ch == '[' && (last == tDecl || k == pattern && !inInit || last == tComma && (k == block || k == paren) && declList ||
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma) ||
 				k == paren && (last == tStart || last == tComma) && (c.params == 1 || c.params == 2 && arrowAfterParen(src, c.parenAt)) ||
-				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3))
+				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && assignedAfter(src, l.pos-1, k == paren && c.params == 3) ||
+				(k == paren && last == tComma || last == tAssign) && assignedAfter(src, l.pos-1, false))
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
@@ -678,7 +679,11 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 					}
 				}
 			case '?':
-				switch next {
+				sig := next // ?. and ?? are adjacent; otherwise look past trivia
+				if next != '.' && next != '?' {
+					sig = byteAt(src, l.skipTrivia())
+				}
+				switch sig {
 				case '.':
 					l.pos++
 					dot, last = true, tOp
