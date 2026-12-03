@@ -305,6 +305,9 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		arrowEnd = false
 		wasExportWord, wasReturnWord, wasHeritageEnd, wasBracketEnd, wasCatch := exportWord, returnWord, heritageEnd, bracketEnd, catchKw
 		exportWord, returnWord, heritageEnd, bracketEnd, catchKw = false, false, false, false, false
+		// After a complete annotation or assertion type, '<' is a comparison
+		// unless a valid type-argument list follows: x as number < y.
+		assertEnd := typeMode && angles == 0 && !typeAlias && !c.typeExpr && k != typeBody && last.endsExpr()
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -330,19 +333,20 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		case ch == '/' && !last.endsExpr() && last != tGt: // after foo<T>, / divides
 			l.regex()
 			last = tValue
-		case ch == '<' && l.peek(1) == '<' && last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr:
+		case ch == '<' && l.peek(1) == '<' && last.endsExpr() && (!typeMode || assertEnd) && !typeAlias && !c.typeExpr:
 			l.pos += 2 // left shift: never type arguments
 			if byteAt(src, l.pos) == '=' {
 				l.pos++
 			}
 			last = tOp
+			clearType()
 		case ch == '<' && l.jsx && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.jsxElement(cur):
 			last = tValue
 		case ch == '<' && !last.endsExpr() && !typeMode && !typeAlias && !c.typeExpr && l.peek(1) != '=':
 			l.pos++ // type assertion in .ts, or a generic arrow (in .tsx once JSX is ruled out)
 			last, typeMode, angle = tTypeOp, true, angleAssert
 			angles++
-		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
+		case ch == '<' && (typeMode && !(assertEnd && !l.typeArgList(l.pos)) || typeAlias || c.typeExpr || last == tIdent && l.ts &&
 			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0 &&
 				typeArgsBody(src[l.pos+1:skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0)])) || l.spacedTypeArgs(l.pos)) ||
 			(last == tCloseParen || wasBracketEnd) && l.ts && l.spacedTypeArgs(l.pos) ||
@@ -1453,6 +1457,18 @@ func (l *lexer) spacedTypeArgs(i int) bool {
 	return typeArgsBody(src[i+1 : end-1])
 }
 
+// typeArgList reports whether the '<' at i opens a closed, plausible
+// type-argument list, scanning with the same per-file budget.
+func (l *lexer) typeArgList(i int) bool {
+	if byteAt(l.src, i+1) == '<' {
+		return false
+	}
+	s := l.src[:min(i+512+l.typeArgBudget, len(l.src))]
+	end := skipBalanced(s, i, '<', '>', 0)
+	l.typeArgBudget -= max(0, end-i-512)
+	return s[end-1] == '>' && typeArgsBody(s[i+1:end-1])
+}
+
 // typeArgsBody reports whether the text inside <...> (or its first 512 bytes,
 // when unclosed) can be a type-argument list: brackets that close early, ';'
 // at the top level, && or || mean a comparison.
@@ -1519,7 +1535,7 @@ func continuesLine(src []byte, i int) bool {
 	if b := byteAt(src, i); (b == '+' || b == '-') && byteAt(src, i+1) == b {
 		return false // a line break before ++ or -- ends the statement
 	}
-	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0
+	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0 || hasWord(src, i, "instanceof") || hasWord(src, i, "in")
 }
 
 // skipTrivia returns the index of the next significant byte from l.pos. It
