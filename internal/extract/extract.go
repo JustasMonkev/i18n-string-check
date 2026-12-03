@@ -410,7 +410,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				(c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)),
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma || wasRest),
 				k == paren && last == tStart && l.assignedAfter(l.pos-1, c.params == 3),
-				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false):
+				((k == paren || k == block || k == bracket) && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false):
 				child = pattern // a parameter or array-element pattern, as in f({ a }) or [{ a }]
 			case last == tArrow || last == tCloseParen || last == tBlockKw || last == tGt || last == tIdent || last == tValue ||
 				(k == block && (last == tStart || last == tStmt)) || (k == classBody && last != tAssign && last != tOp):
@@ -471,7 +471,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				k == bracket && c.binding && !inInit && (last == tStart || last == tComma || wasRest) ||
 				k == paren && (last == tStart || last == tComma || wasRest) && (c.params == 1 || c.params == 2 && l.arrowAfterParen(c.parenAt)) ||
 				(k == paren && last == tStart || k == block && (last == tStart || last == tStmt)) && l.assignedAfter(l.pos-1, k == paren && c.params == 3) ||
-				(k == paren && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false))
+				((k == paren || k == block || k == bracket) && last == tComma || last == tAssign || last == tOp || (k == subst || k == jsxExpr) && last == tStart) && l.assignedAfter(l.pos-1, false))
 			if ch == '(' && k == classBody && !inInit && l.ts && childCtx.params == 0 && (wasDeclName || last == tValue || wasBracketEnd) {
 				if end, ok := signatureEnd(src, l.pos-1); ok {
 					l.pos, last = end, tValue // f(x: "a"): void; is an erased overload signature
@@ -1472,11 +1472,9 @@ func returnTypeArrow(src []byte, i int, allowBareIdent bool, limit int) (bool, i
 			}
 			lastWasParamParen, lastWasTypeAtom, singleIdent = false, true, false
 			atoms++
-		case isIdentStart(ch):
+		case isIdentStart(ch) || ch == '\\':
 			start := i
-			for i < len(s) && isIdentPart(s[i]) {
-				i++
-			}
+			i = identEnd(s, i) // also \u0052 escapes
 			word := s[start:i]
 			switch {
 			case string(word) == "extends":

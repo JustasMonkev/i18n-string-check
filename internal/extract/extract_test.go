@@ -1036,6 +1036,10 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"optional class method", "a.ts", `class C { f?({"Sign in now": x}: {"Sign in now": string}) {} }`, "Sign in now"},
 		{"optional generic class method", "a.tsx", `class C { f?<T>({"Sign in now": x}: {"Sign in now": T}) {} }`, "Sign in now"},
 		{"assignment pattern with JSX default", "a.tsx", `let label, element; ([{"Sign in now": label}, element = <div>]</div>] = xs);`, "Sign in now"},
+		{"arrow return type with escaped name", "a.ts", `type R = string; const f = ({"Sign in now": x}: {"Sign in now": string}): \u0052 => x;`, "Sign in now"},
+		{"assignment pattern after statement comma", "a.js", `let label; 0, {"Sign in now": label} = obj;`, "Sign in now"},
+		{"array assignment pattern after statement comma", "a.js", `let label; 0, [{"Sign in now": label}] = xs;`, "Sign in now"},
+		{"assignment pattern after array comma", "a.js", `let label; [0, {"Sign in now": label} = obj];`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"spread array argument", "a.js", `f(...[{"Sign in later": 1}]); const label = "Sign in now";`, "Sign in now"},
 		{"computed call in object value", "a.ts", `const o = { a: fns["x"]({"Sign in later": 1}) }; const label = "Sign in now";`, "Sign in now"},
