@@ -321,6 +321,15 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		exportWord, returnWord, heritageEnd, bracketEnd, catchKw, bindingName, restOp, exprGt = false, false, false, false, false, false, false, false
 		// After a complete annotation or assertion type, '<' is a comparison
 		// unless a valid type-argument list follows: x as number < y.
+		if ch == '<' && k == classBody && !inInit && l.ts && (wasDeclName || last == tValue || wasBracketEnd) {
+			// f<T extends "a">(x: T): void; is an erased overload signature too.
+			if e := skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0); src[e-1] == '>' && byteAt(src, skipTrivia(src, e)) == '(' {
+				if end, ok := signatureEnd(src, skipTrivia(src, e)); ok {
+					l.pos, last = end, tValue
+					continue
+				}
+			}
+		}
 		assertEnd := typeMode && angles == 0 && !typeAlias && !c.typeExpr && k != typeBody && last.endsExpr()
 		switch {
 		case ch == '\'' || ch == '"':
@@ -1808,7 +1817,8 @@ func continuesLine(src []byte, i int) bool {
 	if b := byteAt(src, i); (b == '+' || b == '-') && byteAt(src, i+1) == b {
 		return false // a line break before ++ or -- ends the statement
 	}
-	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0 || hasWord(src, i, "instanceof") || hasWord(src, i, "in")
+	return i < len(src) && strings.IndexByte(".?([+-*/%&|^=<>,:`", src[i]) >= 0 || byteAt(src, i) == '!' && byteAt(src, i+1) == '=' ||
+		hasWord(src, i, "instanceof") || hasWord(src, i, "in")
 }
 
 // skipTrivia returns the index of the next significant byte from l.pos. It
