@@ -227,6 +227,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 	fnBodyNext := false                          // after the function keyword: its body is the next block
 	heritageEnd := false                         // previous token closed a function body in a class heritage clause
 	innerClass := 0                              // class expressions open inside other classes' heritage clauses
+	bracketEnd, catchKw := false, false          // previous token: a closing ] / the catch keyword
 	lineBreak := false
 	arrowEnd := false // previous token closed an arrow function's block body
 	pending := block
@@ -299,8 +300,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 		wasDot, wasRequire, wasControl, wasSpecifier, wasAsync, wasFnKw, wasDeclName, wasFnTypeParams, afterNewline := dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak
 		dot, require, control, specifier, asyncKw, fnKw, declName, fnTypeParams, lineBreak = false, false, false, false, false, false, false, false, false
 		arrowEnd = false
-		wasExportWord, wasReturnWord, wasHeritageEnd := exportWord, returnWord, heritageEnd
-		exportWord, returnWord, heritageEnd = false, false, false
+		wasExportWord, wasReturnWord, wasHeritageEnd, wasBracketEnd, wasCatch := exportWord, returnWord, heritageEnd, bracketEnd, catchKw
+		exportWord, returnWord, heritageEnd, bracketEnd, catchKw = false, false, false, false, false
 		switch {
 		case ch == '\'' || ch == '"':
 			start := l.pos
@@ -338,7 +339,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
 			((src[l.pos-1] > ' ' && l.peek(1) != '(' && l.peek(1) != '`') || spacedTypeArgs(src, l.pos)) ||
-			(last == tCloseParen || last == tValue && prevByte(src, l.pos) == ']') && l.ts && spacedTypeArgs(src, l.pos)):
+			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
 				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName {
@@ -429,8 +430,8 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			if ch == '(' {
 				prevBeforeParen := last
 				childCtx.params, childCtx.parenAt = 0, l.pos-1
-				if wasFnKw || wasDeclName {
-					childCtx.params = 1
+				if wasFnKw || wasDeclName || wasCatch {
+					childCtx.params = 1 // function parameters or a catch binding
 				} else if !last.endsExpr() || wasAsync {
 					childCtx.params = 2
 				}
@@ -444,7 +445,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			} else {
 				l.code(bracket, childCtx, false, ']')
-				last = tValue
+				last, bracketEnd = tValue, true
 			}
 		case ch == ')' || ch == ']' || ch == '}':
 			if ch == closer {
@@ -496,13 +497,17 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			switch word := src[start:l.pos]; string(word) {
 			case "require":
 				require = true
+			case "catch":
+				catchKw = true
 			case "async":
 				// async after export, or on the line after return: a declaration follows.
 				asyncKw, beforeAsync, asyncAfterExport = !prev.endsExpr(), prev, wasExportWord || afterNewline && wasReturnWord
 			case "function":
 				fnKw, declName, fnBodyNext = true, true, true
 				p, decl := prev, wasExportWord
-				if wasAsync {
+				if wasAsync && afterNewline {
+					decl = true // return async\nfunction g() {}: the line break ends the return
+				} else if wasAsync {
 					p, decl = beforeAsync, asyncAfterExport // return async function () {}
 				}
 				if afterNewline && wasReturnWord {
@@ -855,14 +860,6 @@ func assignedAfter(src []byte, i int) bool {
 		return byteAt(src, j+1) != '=' && byteAt(src, j+1) != '>'
 	}
 	return hasWord(src, j, "of")
-}
-
-// prevByte returns the last non-whitespace byte before i, or 0.
-func prevByte(src []byte, i int) byte {
-	for i > 0 && src[i-1] <= ' ' {
-		i--
-	}
-	return byteAt(src, i-1)
 }
 
 // regexCanStart reports whether a '/' at i starts a regex literal, judged by

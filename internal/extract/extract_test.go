@@ -335,6 +335,8 @@ func TestStatementBoundaries(t *testing.T) {
 		{"optional generic require call", "a.ts", `const dep = require?.<unknown>("Sign in later"); const label = "Sign in now";`, "Sign in now"},
 		{"async function declaration after return line break", "a.js", "function f(){ return\nasync function g(){}\n/}/.test(value); } const label = \"Sign in now\";", "Sign in now"},
 		{"division after instantiation expression", "a.ts", `const n = foo<string> / 2; const label = "Sign in now";`, "Sign in now"},
+		{"function declaration after return async line break", "a.js", "function f(){ return async\nfunction g(){}\n/}/.test(value); } const label = \"Sign in now\";", "Sign in now"},
+		{"type args after computed callee and comment", "a.ts", `const x = foo["bar"] /* comment */ <{label: "Sign in later"}>(); const label = "Sign in now";`, "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
@@ -822,6 +824,8 @@ func TestDestructuringPatternKeys(t *testing.T) {
 		{"later declarator array pattern", "a.js", `const first = 1, [{"Sign in now": label}] = obj;`, "Sign in now"},
 		{"array assignment pattern in parens", "a.js", `let value; ([{"Sign in now": value}] = xs);`, "Sign in now"},
 		{"array assignment pattern statement", "a.js", `let value; [{"Sign in now": value}] = xs;`, "Sign in now"},
+		{"catch binding pattern", "a.js", `try {} catch ({"Sign in now": message}) {}`, "Sign in now"},
+		{"catch array binding pattern", "a.js", `try {} catch ([{"Sign in now": message}]) {}`, "Sign in now"},
 		// Object literals stay filtered as keys.
 		{"array literal statement", "a.js", `[{ "Sign in later": 1 }].forEach(f); const label = "Sign in now";`, "Sign in now"},
 		{"later declarator object value", "a.js", `const a = 1, b = { "Sign in later": 1 }; const label = "Sign in now";`, "Sign in now"},
