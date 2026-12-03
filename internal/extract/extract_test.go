@@ -383,6 +383,7 @@ func TestStatementBoundaries(t *testing.T) {
 		{"getter named satisfies in object", "a.ts", `const o = { get satisfies() { return {label: "Sign in now"}.label; } };`, "Sign in now"},
 		{"as assertion in class field", "a.ts", `class C { x = y as { label: "Sign in later" }; } const label = "Sign in now";`, "Sign in now"},
 		{"html comment in script", "a.js", "<!-- don't scan this comment\nconst label = \"Sign in now\";", "Sign in now"},
+		{"generic async object method named as", "a.ts", `const o = { async as<T>(x = {label: "Sign in now"}) { return x; } };`, "Sign in now"},
 		{"generic call still closes", "a.ts", `const x = f<{ k: "Sign in later" }>({ "Sign in later": 1 }); const label = "Sign in now";`, "Sign in now"},
 		{"object after bitwise or", "a.js", `const x = a | { label: "Sign in now" }.label.length;`, "Sign in now"},
 		{"object after bitwise and", "a.ts", `const x = a & { label: "Sign in now" }.label.length;`, "Sign in now"},
@@ -852,6 +853,15 @@ func TestLongJSXTypeArguments(t *testing.T) {
 		literals := extractSource(t, "a.tsx", src, 8)
 		requireOneLiteral(t, slices.DeleteFunc(literals, func(l Literal) bool { return strings.HasPrefix(l.Literal, "value") }), "Sign in now")
 	}
+}
+
+func TestLongSpacedTypeArguments(t *testing.T) {
+	var b strings.Builder
+	for i := range 50 {
+		fmt.Fprintf(&b, "property%d: number; ", i)
+	}
+	src := `foo <{ ` + b.String() + `label: "Sign in later" }>(); const label = "Sign in now";`
+	requireOneLiteral(t, extractSource(t, "a.ts", src, 8), "Sign in now")
 }
 
 func TestTemplateLiteralTypesSkipped(t *testing.T) {

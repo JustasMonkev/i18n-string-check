@@ -344,10 +344,10 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 			angles++
 		case ch == '<' && (typeMode || typeAlias || c.typeExpr || last == tIdent && l.ts &&
 			(wasDeclName || pending == classBody || pending == typeBody || (src[l.pos-1] > ' ' && strings.IndexByte("(`", byteAt(src, skipTrivia(src, l.pos+1))) < 0 &&
-				typeArgsBody(src[l.pos+1:skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0)])) || spacedTypeArgs(src, l.pos)) ||
-			(last == tCloseParen || wasBracketEnd) && l.ts && spacedTypeArgs(src, l.pos) ||
+				typeArgsBody(src[l.pos+1:skipBalanced(src[:min(l.pos+512, len(src))], l.pos, '<', '>', 0)])) || l.spacedTypeArgs(l.pos)) ||
+			(last == tCloseParen || wasBracketEnd) && l.ts && l.spacedTypeArgs(l.pos) ||
 			k == classBody && !inInit && l.ts && (last == tValue || wasBracketEnd) || // "name"<T>() or [key]<T>() method
-			k == object && l.ts && (last == tValue || wasBracketEnd) && spacedTypeArgs(src, l.pos)):
+			k == object && l.ts && (last == tValue || wasBracketEnd) && l.spacedTypeArgs(l.pos)):
 			l.pos++ // generic type arguments or type parameter list
 			if !typeMode {
 				if typeAlias || pending == classBody || pending == typeBody || k == typeBody || c.typeExpr || wasDeclName || k == classBody && !inInit ||
@@ -553,7 +553,7 @@ func (l *lexer) code(k kind, c ctx, requireArgs bool, closer byte) uint8 {
 				}
 			case "as", "satisfies":
 				if (prev.endsExpr() || prev == tGt) && !afterNewline && !wasFnKw && !(k == classBody && !inInit) &&
-					!(k == object && next == '(') { // not a method name: static as() {}, { get as() {} }
+					!(k == object && (next == '(' || isMethodModifier(wordBefore(src, start)))) { // not a method name: static as() {}, { async as<T>() {} }
 					last, typeMode = tTypeOp, true
 				} // otherwise a plain identifier, as in as(x) or function as() {}
 			case "else", "try", "finally", "do":
@@ -945,6 +945,15 @@ func regexCanStart(src []byte, i int) bool {
 		j--
 	}
 	return exprKeyword(src[j:i]) // after a keyword that expects an expression
+}
+
+// isMethodModifier reports whether word can precede an object method name.
+func isMethodModifier(word []byte) bool {
+	switch string(word) {
+	case "async", "get", "set":
+		return true
+	}
+	return false
 }
 
 // exprKeyword reports whether word is a keyword followed by an expression.
@@ -1393,9 +1402,13 @@ func uniSpace(src []byte, i int) int {
 // spacedTypeArgs reports whether the '<' at i, after whitespace, opens the
 // type arguments of a call, as in foo <T>(): a short balanced list followed
 // by '('. Brackets that close early, ';', && or || mean a comparison.
-func spacedTypeArgs(src []byte, i int) bool {
-	s := src[:min(i+512, len(src))]
+func (l *lexer) spacedTypeArgs(i int) bool {
+	// Scan 512 bytes plus a per-file budget, so long type arguments work and
+	// unclosed '<' runs keep the whole scan linear.
+	src := l.src
+	s := src[:min(i+512+l.typeArgBudget, len(src))]
 	end := skipBalanced(s, i, '<', '>', 0)
+	l.typeArgBudget -= max(0, end-i-512)
 	if s[end-1] != '>' {
 		return false
 	}
